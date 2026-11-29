@@ -106,9 +106,10 @@ jobs:
             no path ending in `SKILL.md`. For each listed path that exists on the base branch, read the base
             version (`git show origin/${{ github.event.pull_request.base.ref }}:<path>`) and the criteria
             files it points to, also from the base, so the change under review cannot rewrite its own rules.
-            A change that breaks one of those criteria is a Standards finding citing that criterion's line,
-            even where the linter skip above would drop it. Report each other listed path as one Standards
-            `nit`: `Quality skill unavailable in CI: <path>`.
+            A change that breaks one of those criteria is a Standards finding citing that criterion's
+            line on the base branch, written as `<path>:<line> (base)`, even where the linter skip above
+            would drop it. Report each other listed path as one Standards `nit`:
+            `Quality skill unavailable on the base branch: <path>`.
 
             ## 5. What to look for, in priority order
             1. Bugs, security problems, and data loss risks.
@@ -149,6 +150,7 @@ jobs:
 
             Format every finding as one item:
             `<ID> [<severity>] <path>:<line> — <problem>. Fix: <fix>.`
+            Add ` (base)` after `<line>` when the cited line comes from the base branch, not the PR.
             IDs are `S1`, `S2`, ... for Standards and `P1`, `P2`, ... for Spec.
 
             ## 8. Comment
