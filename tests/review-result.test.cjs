@@ -136,3 +136,14 @@ test('comment boundary is captured before OpenCode, including paginated comments
     assert.equal(boundary, expected);
   }
 });
+
+// The quality-skill nit names the base branch, and a criterion read from the
+// base is cited with `(base)`, so a reader opens the file the reviewer read.
+test('quality-skill wording and base citations match the rule', () => {
+  assert.match(workflow, /Quality skill unavailable on the base branch: <path>/);
+  assert.match(workflow, /`<path>:<line> \(base\)`/);
+  assert.doesNotMatch(workflow, /Quality skill unavailable in CI/);
+  const readme = readFileSync(join(__dirname, '../README.md'), 'utf8');
+  assert.match(readme, /not on the base branch/);
+  assert.doesNotMatch(readme, /not in the repository/);
+});
