@@ -22,7 +22,9 @@ jobs:
     concurrency:
       group: opencode-review-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    runs-on: ubuntu-latest
+    # Private repos run on the self-hosted VPS (no Actions minutes); public repos
+    # stay on GitHub-hosted runners, which are free and keep outside code off the VPS.
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
