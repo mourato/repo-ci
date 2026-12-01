@@ -34,14 +34,14 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      # Pinned install instead of anomalyco/opencode/github@latest: that action
-      # asks the GitHub API for the latest release first and fails when the
-      # call is rate-limited. Bump OPENCODE_VERSION by hand.
+      # Install the latest OpenCode v2 into an isolated runner temp directory so
+      # self-hosted VPS jobs never overwrite the host's local opencode binary.
       - name: Install opencode
         env:
-          OPENCODE_VERSION: 1.19.5
+          HOME: ${{ runner.temp }}/opencode-home
         run: |
-          curl -fsSL https://opencode.ai/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
+          mkdir -p "$HOME"
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
       - name: Record comment boundary
         id: comment-boundary
@@ -55,16 +55,29 @@ jobs:
             });
             return comments.reduce((last, comment) => Math.max(last, comment.id), 0);
       - name: Run opencode
-        run: opencode github run
+        run: |
+          set -euo pipefail
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+          REVIEW_FILE="${RUNNER_TEMP}/opencode-review.md"
+          opencode run --standalone --auto --archived --model "${MODEL}#${VARIANT}" "$PROMPT" > "$REVIEW_FILE"
+          if [ ! -s "$REVIEW_FILE" ]; then
+            echo "OpenCode produced an empty review." >&2
+            exit 1
+          fi
+          printf '\n\n[github run](/%s/actions/runs/%s)\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$REVIEW_FILE"
+          gh pr comment "$PR_NUMBER" --body-file "$REVIEW_FILE"
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           MODEL: ${{ inputs.model }}
           VARIANT: high
-          # The review runs unattended: a permission prompt would hang until the
-          # job timeout. Deny access outside the checkout so the request fails fast.
-          OPENCODE_PERMISSION: '{"external_directory":"deny"}'
-          USE_GITHUB_TOKEN: 'true'
+          # Isolate CI state and config from the self-hosted VPS user's ~/.config/opencode.
+          XDG_CONFIG_HOME: ${{ runner.temp }}/opencode-xdg/config
+          XDG_DATA_HOME: ${{ runner.temp }}/opencode-xdg/data
+          XDG_STATE_HOME: ${{ runner.temp }}/opencode-xdg/state
+          XDG_CACHE_HOME: ${{ runner.temp }}/opencode-xdg/cache
           PROMPT: |
             Review pull request #${{ github.event.pull_request.number }} on two separate axes: Standards and Spec.
             Do not edit files, commit, or push. Do not write to GitHub yourself: no `gh pr comment`, `gh pr review`, or POST via `gh api`.
