@@ -1,0 +1,63 @@
+# Moves every private repository's CI between the VPS and GitHub-hosted runners.
+#
+# healthchecks.io calls this when the VPS stops or resumes pinging:
+#   POST https://api.github.com/repos/mourato/repo-ci/dispatches
+#   {"event_type": "vps-down"}   or   {"event_type": "vps-up"}
+# Run it by hand with workflow_dispatch when the webhook did not fire.
+#
+# down: sets CI_RUNNER=["ubuntu-latest"] in each private repo, then cancels and
+#       reruns runs stuck in the queue, which never pick up the new variable.
+# up:   deletes CI_RUNNER, so workflows fall back to their VPS default.
+#
+# Needs the FALLBACK_TOKEN secret: a fine-grained token for all of the owner's
+# repositories with Variables and Actions read/write and Metadata read.
+name: vps-fallback
+
+on:
+  repository_dispatch:
+    types: [vps-down, vps-up]
+  workflow_dispatch:
+    inputs:
+      state:
+        description: VPS state
+        type: choice
+        options: [down, up]
+
+concurrency:
+  group: vps-fallback
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  switch:
+    # Always GitHub-hosted: this must run while the VPS is offline.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.FALLBACK_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      STATE: ${{ inputs.state || (github.event.action == 'vps-down' && 'down' || 'up') }}
+    steps:
+      - name: Switch CI_RUNNER in every private repository
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo '::error::FALLBACK_TOKEN secret is missing'; exit 1; }
+          fail=0
+          for repo in $(gh repo list "$OWNER" --visibility private --no-archived --limit 200 --json nameWithOwner -q '.[].nameWithOwner'); do
+            if [ "$STATE" = down ]; then
+              gh variable set CI_RUNNER --repo "$repo" --body '["ubuntu-latest"]' || { echo "::warning::$repo: variable not set"; fail=1; continue; }
+              for id in $(gh run list --repo "$repo" --status queued --limit 50 --json databaseId -q '.[].databaseId'); do
+                gh run cancel "$id" --repo "$repo" >/dev/null || continue
+                for _ in 1 2 3 4 5 6; do
+                  [ "$(gh run view "$id" --repo "$repo" --json status -q .status)" = completed ] && break
+                  sleep 5
+                done
+                gh run rerun "$id" --repo "$repo" >/dev/null || echo "::warning::$repo: run $id not rerun"
+              done
+            else
+              gh variable delete CI_RUNNER --repo "$repo" 2>/dev/null || true
+            fi
+            echo "$repo: $STATE"
+          done
+          exit "$fail"
