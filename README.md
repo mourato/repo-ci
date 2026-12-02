@@ -10,10 +10,10 @@ Shared AI workflows for my repositories.
   fails the `secret-scan / gitleaks` check when it finds a secret. The log redacts
   secret values. It stands in for GitHub secret scanning, which private
   repositories on the Free plan lack, but only for commits that arrive through
-  a PR: direct pushes to the default branch are not scanned. A PR labeled
-  `local-review` skips this scan; the agent merge script
-  runs gitleaks locally on the PR commits instead. Repositories with an older `ai.yml` must add the
-  `secret-scan` job from the template.
+  a PR: direct pushes to the default branch are not scanned. It runs on
+  `local-review` PRs too, so merging never needs gitleaks installed locally.
+  Repositories with an older `ai.yml` must add the `secret-scan` job from the
+  template.
 
 - `vps-fallback.yml`: moves private-repo CI off the VPS while it is down. See
   [VPS fallback](#vps-fallback).
