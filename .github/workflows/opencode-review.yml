@@ -24,7 +24,9 @@ jobs:
       cancel-in-progress: true
     # Private repos run on the self-hosted VPS (no Actions minutes); public repos
     # stay on GitHub-hosted runners, which are free and keep outside code off the VPS.
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
+    # The caller's CI_RUNNER variable, set by vps-fallback.yml while the VPS is
+    # down, moves private repos to a GitHub-hosted runner.
+    runs-on: ${{ github.event.repository.private && fromJSON(vars.CI_RUNNER || '["self-hosted","vps"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
