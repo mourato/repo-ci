@@ -131,9 +131,9 @@ jobs:
             ## 5. What to look for, in priority order
             1. Bugs, security problems, and data loss risks.
             2. Violations of a documented repo standard, citing the file and rule.
-            3. A behavior change without an update to README.md or docs/, unless the PR states why.
-            4. Code smells from this baseline (Fowler, Refactoring ch. 3). A documented repo standard
-               always wins over it. Each smell is a judgement call ("possible Feature Envy"), never a hard violation:
+            3. A behavior change without an update to README.md or docs/, unless the PR states why. Report it as nit.
+            4. Code smells from this baseline (Fowler, Refactoring ch. 3). A documented repo standard always wins over it. Report smells as nit.
+               Each smell is a judgement call ("possible Feature Envy"), never a hard violation:
                - Mysterious Name: name does not reveal what it does or holds. Fix: rename.
                - Duplicated Code: same logic shape in more than one hunk or file. Fix: extract shared shape.
                - Feature Envy: method uses another object's data more than its own. Fix: move it to that data.
@@ -162,8 +162,8 @@ jobs:
 
             Severity for every finding:
             - `blocker`: breaks the intended behavior or contract, or a security or data loss risk.
-            - `should`: a real defect or standard violation that should be fixed in this PR.
-            - `nit`: minor; fixing it is optional.
+            - `should`: a real defect in behavior, data, or security, or a stated requirement that is missing or wrong. A violation of a standard listed under the repo's `## Review focus` section is also `should`.
+            - `nit`: everything else, including other documented-standard violations, missing docs updates, and code smells. Fixing it is optional.
 
             Format every finding as one item:
             `<ID> [<severity>] <path>:<line> — <problem>. Fix: <fix>.`
