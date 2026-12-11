@@ -132,8 +132,8 @@ jobs:
             1. Bugs, security problems, and data loss risks.
             2. Violations of a documented repo standard, citing the file and rule.
             3. A behavior change without an update to README.md or docs/, unless the PR states why. Report it as nit.
-            4. Code smells from this baseline (Fowler, Refactoring ch. 3). A documented repo standard Report smells as nit.
-               always wins over it. Each smell is a judgement call ("possible Feature Envy"), never a hard violation:
+            4. Code smells from this baseline (Fowler, Refactoring ch. 3). A documented repo standard always wins over it. Report smells as nit.
+               Each smell is a judgement call ("possible Feature Envy"), never a hard violation:
                - Mysterious Name: name does not reveal what it does or holds. Fix: rename.
                - Duplicated Code: same logic shape in more than one hunk or file. Fix: extract shared shape.
                - Feature Envy: method uses another object's data more than its own. Fix: move it to that data.
