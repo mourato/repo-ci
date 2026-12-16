@@ -56,6 +56,46 @@ jobs:
               per_page: 100,
             });
             return comments.reduce((last, comment) => Math.max(last, comment.id), 0);
+      - name: Resolve review round
+        id: round
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { execFileSync } = require('child_process');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo,
+              issue_number: context.payload.pull_request.number,
+              per_page: 100,
+            });
+            const trusted = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+            let latest = null;
+            for (const comment of comments) {
+              if (comment.user?.login !== 'github-actions[bot]' && !trusted.includes(comment.author_association)) continue;
+              let found = null;
+              let open = null;
+              for (const line of (comment.body || '').split(/\r?\n/)) {
+                found = line.match(/^REVIEW_SUMMARY head=([a-f0-9]{40}) round=\S+ blocker=(\d+) should=(\d+) nit=(\d+)$/) ?? found;
+                open = line.match(/^<!-- review-open:((?: [SP]\d{1,3}:(?:blocker|should|nit))*) -->$/) ?? open;
+              }
+              if (found) latest = { head: found[1], total: Number(found[2]) + Number(found[3]) + Number(found[4]), open: open ? open[1].trim() : null };
+            }
+            // Closure only follows the newest summary, and only when it names an older ancestor head
+            // and lists exactly the findings it counted; anything else gets a full round-1 review.
+            let round = '1';
+            let prev = '';
+            let prevOpen = '';
+            if (latest && latest.head !== context.payload.pull_request.head.sha && latest.open !== null
+                && (latest.open ? latest.open.split(' ').length : 0) === latest.total) {
+              try {
+                execFileSync('git', ['merge-base', '--is-ancestor', latest.head, context.payload.pull_request.head.sha], { stdio: 'ignore' });
+                round = 'closure';
+                prev = latest.head;
+                prevOpen = latest.open;
+              } catch {}
+            }
+            core.setOutput('round', round);
+            core.setOutput('prev', prev);
+            core.setOutput('prev_open', prevOpen);
       - name: Run opencode
         run: |
           set -euo pipefail
@@ -66,13 +106,10 @@ jobs:
             echo "OpenCode produced an empty review." >&2
             exit 1
           fi
-          printf '\n\n[github run](/%s/actions/runs/%s)\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$REVIEW_FILE"
-          gh pr comment "$PR_NUMBER" --body-file "$REVIEW_FILE"
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           MODEL: ${{ inputs.model }}
           VARIANT: high
           # Isolate CI state and config from the self-hosted VPS user's ~/.config/opencode.
@@ -83,24 +120,26 @@ jobs:
           PROMPT: |
             Review pull request #${{ github.event.pull_request.number }} on two separate axes: Standards and Spec.
             Do not edit files, commit, or push. Do not write to GitHub yourself: no `gh pr comment`, `gh pr review`, or POST via `gh api`.
-            Your final response is the review: opencode posts it as the PR comment, so it must contain the review text only.
+            Your final response is the review as one JSON object (see section 8): the workflow turns it into the PR comment.
 
             ## 1. Round
-            Read earlier comments on this PR (`gh pr view ${{ github.event.pull_request.number }} --comments`) and find the newest
-            line `REVIEW_SUMMARY head=<sha> ...`. Call that SHA PREV.
-            - Round 1: no PREV, or PREV is not an ancestor of the head
-              (`git merge-base --is-ancestor PREV ${{ github.event.pull_request.head.sha }}` fails, for example after a rebase).
-              Review the full diff: `git diff origin/${{ github.event.pull_request.base.ref }}...HEAD` and
+            The workflow already decided the round: `${{ steps.round.outputs.round }}`.
+            PREV is `${{ steps.round.outputs.prev }}` (empty in round 1).
+            - Round 1: review the full diff: `git diff origin/${{ github.event.pull_request.base.ref }}...HEAD` and
               `git log origin/${{ github.event.pull_request.base.ref }}..HEAD --oneline`.
-            - Closure round: PREV is an ancestor of the head. This is a closure check, not a fresh review.
+            - Closure round: this is a closure check, not a fresh review.
               Read the delta only: `git diff PREV..${{ github.event.pull_request.head.sha }}`. Use the full diff only as context.
+            Read earlier comments on this PR (`gh pr view ${{ github.event.pull_request.number }} --comments`) for the PREV review and any `CI triage` answers.
             The reviewed head is `${{ github.event.pull_request.head.sha }}`.
 
             ## 2. Previous findings (closure round only)
-            For each finding in the PREV review, report `resolved` or `still open`, keeping its ID.
+            In round 1, `previous` is an empty array.
+            In a closure round, add one `previous` entry for every open finding of the PREV review, keeping its
+            `id` and `severity`, with `status` set to `resolved`, `still open`, or `settled` and a short `note`.
+            Report a still-open finding only in `previous`, never again under `standards` or `spec`.
             The author answers each review in a comment that starts with `CI triage`. A finding it
-            marks `deferred`, `dropped`, or `dismissed` is settled: list it once as `settled` with
-            that disposition, and never report it again under Standards or Spec.
+            marks `deferred`, `dropped`, or `dismissed` is settled: list it once with status `settled` and
+            that disposition in the note, and never report it again under `standards` or `spec`.
             Report a new finding only when it is inside the delta, or when it is a security or
             data loss defect anywhere. Do not report anything else outside the delta.
 
@@ -111,7 +150,7 @@ jobs:
             2. A spec or plan file under `docs/`, `specs/`, or `.scratch/` that matches the branch name
                (`${{ github.event.pull_request.head.ref }}`) or the feature.
             3. The PR title and body (`gh pr view ${{ github.event.pull_request.number }}`), only if it states requirements.
-            If none of these states a requirement, report "No spec available" for the Spec axis.
+            If none of these states a requirement, leave `spec` empty and set `spec_note` to "No spec available".
 
             ## 4. Standards sources
             Read every file in the repo that documents how code should be written:
@@ -124,7 +163,7 @@ jobs:
             version (`git show origin/${{ github.event.pull_request.base.ref }}:<path>`) and the criteria
             files it points to, also from the base, so the change under review cannot rewrite its own rules.
             A change that breaks one of those criteria is a Standards finding citing that criterion's
-            line on the base branch, written as `<path>:<line> (base)`, even where the linter skip above
+            line on the base branch, with `base` set to `true`, even where the linter skip above
             would drop it. Report each other listed path as one Standards `nit`:
             `Quality skill unavailable on the base branch: <path>`.
 
@@ -152,7 +191,7 @@ jobs:
               A preference without a concrete defect is not a finding.
             - You see only this repository. Code it calls from elsewhere (for example a shared
               workflow in another repo) is out of view: do not report it as missing. If a finding
-              depends on such code, mark it `unverifiable`.
+              depends on such code, write `unverifiable` in the problem text and give it severity `nit`.
 
             ## 7. Review each axis independently
             Standards: per file/hunk, violations of documented standards, bugs, and smells.
@@ -165,18 +204,124 @@ jobs:
             - `should`: a real defect in behavior, data, or security, or a stated requirement that is missing or wrong. A violation of a standard listed under the repo's `## Review focus` section is also `should`.
             - `nit`: everything else, including other documented-standard violations, missing docs updates, and code smells. Fixing it is optional.
 
-            Format every finding as one item:
-            `<ID> [<severity>] <path>:<line> — <problem>. Fix: <fix>.`
-            Add ` (base)` after `<line>` when the cited line comes from the base branch, not the PR.
-            IDs are `S1`, `S2`, ... for Standards and `P1`, `P2`, ... for Spec.
-
-            ## 8. Comment
-            Write the review as your final response in English, under 800 words, with exactly these sections:
-            `## Previous findings` (closure round only), `## Standards`, `## Spec`, and a final one-line
-            summary with the number of findings per axis and the worst issue within each axis.
-            Do not merge or rerank findings across axes. If an axis has no findings, say so in one line.
-            End the comment with this exact line, filled in:
-            `REVIEW_SUMMARY head=${{ github.event.pull_request.head.sha }} round=<1|closure> blocker=<n> should=<n> nit=<n>`
+            ## 8. Output
+            Your final response is exactly one JSON object and nothing else: no prose, no Markdown, no code fence.
+            The workflow validates it, writes the comment, counts the findings, and adds the `REVIEW_SUMMARY`
+            line. A response that is not valid JSON in this shape fails the run. Shape:
+            {"previous": [<previous entry>, ...], "standards": [<finding>, ...], "spec": [<finding>, ...], "spec_note": "<optional>"}
+            Finding: {"id": "S1", "severity": "blocker|should|nit", "path": "<file>", "line": 12,
+              "base": false, "problem": "<what is wrong>", "fix": "<how to fix it>"}
+            - `id`: `S1`, `S2`, ... in `standards` and `P1`, `P2`, ... in `spec`. Every `id` is unique across `previous`,
+              `standards`, and `spec`: in a closure round, number new findings after the highest `S` or `P` id in PREV.
+            - Limits: at most 50 entries per `standards` and `spec`, 100 in `previous`; `path` up to 200 characters,
+              `problem` 600, `fix` 400, `note` and `spec_note` 300; at most 100 open findings in total
+              (new findings plus `still open` entries) and a rendered comment under 60000 characters.
+            - `line`: a positive integer. Set `base` to `true` only when the cited line comes from the base branch, not the PR; omit it otherwise.
+            Previous entry: {"id": "S1", "severity": "blocker|should|nit", "status": "resolved|still open|settled", "note": "<why>"}
+            An axis with no findings is `[]`. If no spec exists, set `spec` to `[]` and `spec_note` to "No spec available".
+            Write every string in English and keep the whole response under 800 words.
+      - name: Build review summary
+        uses: actions/github-script@v8
+        env:
+          REVIEW_FILE: ${{ runner.temp }}/opencode-review.md
+          REVIEW_ROUND: ${{ steps.round.outputs.round }}
+          REVIEW_PREV_OPEN: ${{ steps.round.outputs.prev_open }}
+        with:
+          script: |
+            const fs = require('fs');
+            const file = process.env.REVIEW_FILE;
+            const round = process.env.REVIEW_ROUND;
+            const severities = ['blocker', 'should', 'nit'];
+            const statuses = ['resolved', 'still open', 'settled'];
+            const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+            // One line, with mentions, markdown links, and HTML openers neutralized: the text comes from untrusted PR content.
+            const oneLine = value => value.replace(/\s+/g, ' ').trim()
+              .replace(/@/g, '@\u200b').replace(/\]\(/g, ']\u200b(').replace(/</g, '<\u200b');
+            const ids = new Set();
+            function entries(name, list, idPattern, required, optional, limits, max) {
+              if (!Array.isArray(list) || list.length > max) throw new Error(`${name} must be an array of at most ${max} entries.`);
+              return list.map((entry, index) => {
+                const where = `${name}[${index}]`;
+                const keys = isObject(entry) ? Object.keys(entry) : [];
+                if (!isObject(entry) || !required.every(key => keys.includes(key)) || !keys.every(key => required.includes(key) || optional.includes(key))) {
+                  throw new Error(`${where} must be an object with the keys ${required.join(', ')}${optional.length ? ` (optional: ${optional.join(', ')})` : ''}.`);
+                }
+                if (typeof entry.id !== 'string' || !idPattern.test(entry.id) || ids.has(entry.id)) throw new Error(`${where}.id must match ${idPattern} and be unique across previous, standards, and spec.`);
+                ids.add(entry.id);
+                if (!severities.includes(entry.severity)) throw new Error(`${where}.severity must be blocker, should, or nit.`);
+                for (const [key, max] of Object.entries(limits)) {
+                  if (typeof entry[key] !== 'string' || !entry[key].trim() || entry[key].length > max) throw new Error(`${where}.${key} must be a non-empty string of at most ${max} characters.`);
+                }
+                if (Object.hasOwn(entry, 'line') && !(Number.isInteger(entry.line) && entry.line >= 1)) throw new Error(`${where}.line must be a positive integer.`);
+                if (Object.hasOwn(entry, 'status') && !statuses.includes(entry.status)) throw new Error(`${where}.status must be resolved, still open, or settled.`);
+                if (Object.hasOwn(entry, 'base') && typeof entry.base !== 'boolean') throw new Error(`${where}.base must be a boolean.`);
+                return entry;
+              });
+            }
+            let standards;
+            let spec;
+            let previous;
+            let note = '';
+            try {
+              let raw = fs.readFileSync(file, 'utf8').trim();
+              const fenced = raw.match(/^```(?:json)?\s*\n([\s\S]*)\n```$/);
+              if (fenced) raw = fenced[1];
+              let review;
+              try { review = JSON.parse(raw); } catch { throw new Error('the response is not a single JSON object.'); }
+              const keys = isObject(review) ? Object.keys(review) : [];
+              if (!isObject(review) || !['previous', 'standards', 'spec'].every(key => keys.includes(key)) || !keys.every(key => ['previous', 'standards', 'spec', 'spec_note'].includes(key))) {
+                throw new Error('the object must have previous, standards, and spec, and may have spec_note.');
+              }
+              const finding = ['id', 'severity', 'path', 'line', 'problem', 'fix'];
+              const limits = { path: 200, problem: 600, fix: 400 };
+              previous = entries('previous', review.previous, /^[SP]\d{1,3}$/, ['id', 'severity', 'status', 'note'], [], { note: 300 }, 100);
+              standards = entries('standards', review.standards, /^S\d{1,3}$/, finding, ['base'], limits, 50);
+              spec = entries('spec', review.spec, /^P\d{1,3}$/, finding, ['base'], limits, 50);
+              if (round !== 'closure' && previous.length) throw new Error('previous must be empty in round 1.');
+              const expected = round === 'closure' ? (process.env.REVIEW_PREV_OPEN || '').split(' ').filter(Boolean) : [];
+              const missing = expected.filter(entry => !previous.some(f => `${f.id}:${f.severity}` === entry));
+              if (missing.length) throw new Error(`previous must list every finding the previous review left open, with the same id and severity; missing ${missing.join(', ')}.`);
+              if (Object.hasOwn(review, 'spec_note')) {
+                if (typeof review.spec_note !== 'string' || !review.spec_note.trim() || review.spec_note.length > 300) throw new Error('spec_note must be a non-empty string of at most 300 characters.');
+                note = oneLine(review.spec_note);
+              }
+            } catch (error) {
+              core.setFailed(`Invalid review: ${error.message}`);
+              return;
+            }
+            const item = f => `- ${f.id} [${f.severity}] ${oneLine(f.path)}:${f.line}${f.base ? ' (base)' : ''} — ${oneLine(f.problem)} Fix: ${oneLine(f.fix)}`;
+            const worst = list => severities.find(severity => list.some(f => f.severity === severity)) ?? 'none';
+            const out = [];
+            if (round === 'closure') {
+              out.push('## Previous findings', ...(previous.length ? previous.map(f => `- ${f.id} [${f.severity}] ${f.status} — ${oneLine(f.note)}`) : ['None.']), '');
+            }
+            out.push('## Standards', ...(standards.length ? standards.map(item) : ['No findings.']), '');
+            out.push('## Spec', ...(spec.length ? spec.map(item) : [note ? `> ${note}` : 'No findings.']), '');
+            out.push(`Standards: ${standards.length} findings, worst ${worst(standards)}. Spec: ${spec.length} findings, worst ${worst(spec)}.`);
+            const open = [...standards, ...spec, ...previous.filter(f => f.status === 'still open')];
+            if (open.length > 100) {
+              core.setFailed('Invalid review: more than 100 open findings.');
+              return;
+            }
+            const counts = Object.fromEntries(severities.map(severity => [severity, open.filter(f => f.severity === severity).length]));
+            const head = context.payload.pull_request.head.sha;
+            const summary = `REVIEW_SUMMARY head=${head} round=${round} blocker=${counts.blocker} should=${counts.should} nit=${counts.nit}`;
+            const marker = `<!-- review-open:${open.map(f => ` ${f.id}:${f.severity}`).join('')} -->`;
+            const comment = `${out.join('\n')}\n\n${marker}\n${summary}\n`;
+            if (comment.length > 60000) {
+              core.setFailed('Invalid review: the rendered comment exceeds 60000 characters.');
+              return;
+            }
+            fs.writeFileSync(file, comment);
+      - name: Post review
+        run: |
+          set -euo pipefail
+          REVIEW_FILE="${RUNNER_TEMP}/opencode-review.md"
+          printf '\n\n[github run](/%s/actions/runs/%s)\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$REVIEW_FILE"
+          gh pr comment "$PR_NUMBER" --body-file "$REVIEW_FILE"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
       - name: Check review result
         uses: actions/github-script@v8
         env:

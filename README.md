@@ -33,8 +33,29 @@ formal approval or request-changes review.
 The Standards axis also checks the criteria of each skill listed in the PR
 body's `Skills de qualidade:` line, read from the base branch. A listed skill
 that is not on the base branch yields one `nit`, so it never fails the check.
-A finding that cites one of those criteria writes its line as
-`<path>:<line> (base)`, so the reader knows the file is the base version.
+A finding that cites one of those criteria sets `base` to `true`, and the
+comment shows `<path>:<line> (base)` so the reader knows the file is the base
+version.
+
+The model never writes the review text or the `REVIEW_SUMMARY` line. It returns
+one JSON object with `previous`, `standards`, `spec`, and an optional
+`spec_note`. Each finding has `id`, `severity` (`blocker`, `should`, `nit`),
+`path`, `line`, `problem`, `fix`, and an optional `base` flag. The workflow
+validates the exact shape, renders the comment, and counts the findings. The run
+fails on anything else: prose, an extra or missing key, an unknown severity, a
+duplicate ID across `previous`, `standards`, and `spec`, a rendered comment over
+60000 characters, or an empty review.
+
+The workflow also decides the round. It reads the newest `REVIEW_SUMMARY` from
+the bot or a repository member. The round is `closure` only when that summary
+names an older ancestor of the head and its hidden `review-open` list matches its
+counts. Otherwise, including a rerun on the same head, it is a full round 1.
+Round 1 must have an empty `previous`. A closure round must list in `previous`
+every finding the last review left open, with the same `id` and `severity`. Every
+`id` is unique across `previous`, `standards`, and `spec`. Only findings in
+`standards`, `spec`, and `previous` entries marked `still open` count, up to 100.
+The comment shows model text on one line, with mentions, markdown links, and HTML
+openers neutralized.
 
 The check accepts only the comment posted by `github-actions[bot]` for the
 current run and attempt, with a valid `REVIEW_SUMMARY` for the reviewed head.
