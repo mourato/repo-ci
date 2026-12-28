@@ -210,3 +210,20 @@ test('compute excludes only confirmed free standard public usage', () => {
     assert.equal(read(change), '105.00 0');
   }
 });
+
+test('a verified compute baseline charges new gross, never stacks discounts and expires', () => {
+  function read(total, month = '2025-01', baseline = '2025-01:14.00:9.00') {
+    const item = { product: 'Actions', unitType: 'minutes', sku: 'actions_linux',
+      repositoryName: 'example/open', grossAmount: total, discountAmount: total, netAmount: 0 };
+    return execFileSync('bash', [path.join(root, 'scripts/read-quota.sh'), '--fixture', '-'], {
+      input: JSON.stringify({ usageItems: [item], publicRepos: ['example/open'] }),
+      stdio: 'pipe', encoding: 'utf8', env: { ...process.env, INCLUDED_QUOTA_USD: '12',
+        COMPUTE_BASELINE: baseline, NOW_EPOCH: String(Date.parse(month + '-02T00:00:00Z') / 1000) },
+    }).trim();
+  }
+  assert.equal(read(14), '75.08 0');
+  assert.equal(read(15.19), '85.00 0');
+  assert.equal(read(2, '2025-02'), '0.00 0');
+  assert.throws(() => read(13));
+  assert.throws(() => read(14, '2025-01', '2025-01:14:-1'));
+});

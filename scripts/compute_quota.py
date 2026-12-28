@@ -30,7 +30,7 @@ def amounts(report):
         yield row, Decimal(value)
 
 
-def estimate(report, public, owner, summary=None):
+def estimate(report, public, owner, summary, month):
     gross = exempt = Decimal(0)
     for row, amount in amounts(report):
         gross += amount
@@ -47,6 +47,19 @@ def estimate(report, public, owner, summary=None):
     if summary is not None:
         # Keep any spend not yet attributed in the detailed report.
         gross = max(gross, sum(value for _, value in amounts(summary)))
+    # Dashboard values cover the same account and cycle. Never add an
+    # inferred exemption to the observed difference. Charge all new gross.
+    snapshot = os.getenv("COMPUTE_BASELINE")
+    if snapshot:
+        cycle, total, compute = snapshot.split(":")
+        if cycle == month.strftime("%Y-%m"):
+            total, compute = Decimal(total), Decimal(compute)
+            if not (total.is_finite() and compute.is_finite() and 0 <= compute <= total):
+                raise ValueError("invalid baseline")
+            margin = Decimal("0.01")  # both dashboard amounts round to cents
+            if gross < total - margin:
+                raise ValueError("report behind baseline")
+            return max(compute + margin, gross - max(0, total - compute - margin))
     return gross - exempt
 
 
@@ -58,12 +71,12 @@ def main():
     if not included.is_finite() or included <= 0:
         raise ValueError("invalid quota")
     now = int(os.environ.get("NOW_EPOCH", time.time()))
+    month = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
     if args.fixture:
         report = json.loads(sys.stdin.read() if str(args.fixture) == "-" else args.fixture.read_text(), parse_float=Decimal)
-        used = estimate(report, set(report.get("publicRepos", [])), "example", report.get("summary"))
+        used = estimate(report, set(report.get("publicRepos", [])), "example", report.get("summary"), month)
     else:
         owner = os.environ["OWNER"].lower()
-        month = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
         kind = "organizations" if os.getenv("BILLING_ACCOUNT_TYPE") == "org" else "users"
         base = f"{kind}/{owner}/settings/billing/usage"
         period = f"?year={month.year}&month={month.month}"
@@ -72,7 +85,7 @@ def main():
         pages = api(f"users/{owner}/repos?type=owner&per_page=100", "--paginate", "--slurp")
         public = {r["full_name"].lower() for page in pages for r in page
                   if r.get("visibility") == "public" and r.get("private") is False}
-        used = estimate(report, public, owner, summary)
+        used = estimate(report, public, owner, summary, month)
     age = max(0, (now - int(report.get("fetched_at_epoch", now))) // 60)
     print(f"{used * 100 / included:.2f} {age}")
 

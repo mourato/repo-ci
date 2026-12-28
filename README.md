@@ -144,6 +144,13 @@ zero. Unattributed costs and unknown SKUs still count. This is an
 estimate, since visibility can change and billing reports can lag.
 If billing or repository discovery fails, the monitor falls back to
 the VPS. No additional token permissions are needed for public lookup.
+When the report cannot classify free usage, the optional Actions secret
+`COMPUTE_BASELINE` accepts `YYYY-MM:grossUSD:computeUsedUSD` from one
+account overview for that UTC month. Use the total gross and the Compute
+meter together, never the discount or net bill. This mode counts every
+new gross dollar plus a cent for display rounding. It replaces the public
+estimate and never subtracts it twice. A report behind the snapshot fails
+closed. The next month ignores the snapshot automatically.
 The reader requires the holder-confirmed
 `INCLUDED_QUOTA_USD` repository variable. Activation additionally needs a `BILLING_TOKEN`
 secret with billing read access (the billing API answered 404 without
