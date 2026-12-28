@@ -191,3 +191,22 @@ test('real routing never falls back to simulated usage or publishes private deta
     }
   }
 });
+
+test('compute excludes only confirmed free standard public usage', () => {
+  const item = { product: 'Actions', unitType: 'minutes', sku: 'Actions Linux',
+    repositoryName: 'example/open', grossAmount: 4.20, discountAmount: 4.20, netAmount: 0 };
+  const privateUse = { ...item, repositoryName: 'example/private', grossAmount: 8.40, discountAmount: 8.40 };
+  function read(change = {}, summary = 12.60) {
+    const data = { publicRepos: ['example/open'], usageItems: [privateUse, { ...item, ...change }],
+      summary: { usageItems: [{ grossAmount: summary }] } };
+    return execFileSync('bash', [path.join(root, 'scripts/read-quota.sh'), '--fixture', '-'],
+      { input: JSON.stringify(data), encoding: 'utf8', env: { ...process.env, INCLUDED_QUOTA_USD: '12' } }).trim();
+  }
+  assert.equal(read(), '70.00 0');
+  assert.equal(read({ repositoryName: 'open', sku: 'actions_linux' }), '70.00 0');
+  assert.equal(read({}, 14.40), '85.00 0');
+  for (const change of [{ sku: 'actions_linux_32_core' }, { repositoryName: 'other/open' },
+    { repositoryName: null }, { netAmount: 1 }, { discountAmount: 0 }, { product: 'Unknown' }]) {
+    assert.equal(read(change), '105.00 0');
+  }
+});

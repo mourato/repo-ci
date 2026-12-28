@@ -6,7 +6,7 @@
 # source=simulation with apply=true fails the run before anything else.
 #
 # Real mode reads the quota via scripts/read-quota.sh from the billing
-# usage summary API, using the BILLING_TOKEN secret, which needs billing
+# usage report and summary APIs, using the BILLING_TOKEN secret, which needs billing
 # read access (the billing API answered 404 without the `user` scope on
 # 2026-12-28, and FALLBACK_TOKEN does not hold billing permission). The
 # included quota is monetary and shared: the holder confirms its USD
