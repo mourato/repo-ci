@@ -18,10 +18,8 @@
 # downgraded to the VPS. Every CI_OFFLOAD_RUNNER write carries a
 # CI_OFFLOAD_EXPIRES_AT sibling (6 h): consumer `route` jobs resolve
 # expired routing to their VPS labels, so a stopped monitor or a failed
-# write can never perpetuate a hosted destination. Until the token, the
-# two variables and the spend confirmation exist there is no schedule
-# and the monitor fails closed: opted-in repositories are routed OFF
-# GitHub-hosted runners and the run ends failed.
+# write can never perpetuate a hosted destination. Scheduling requires explicit opt-in
+# and confirmed spending protection. Missing readings never enable hosting.
 #
 # For each private repository with CI_OFFLOAD_POLICY=on, the destination
 # comes from scripts/quota-decision.sh (hard cut at 85%, stale >12h or
@@ -40,6 +38,8 @@
 name: quota-monitor
 
 on:
+  schedule:
+    - cron: '17 */4 * * *'
   workflow_dispatch:
     inputs:
       source:
@@ -69,68 +69,71 @@ concurrency:
   group: quota-monitor
   cancel-in-progress: false
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   route:
-    # Runs on the VPS itself: the monitor must cost zero billed minutes.
-    runs-on: ["self-hosted", "vps"]
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.private == false &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.QUOTA_MONITOR_ENABLED == 'true' &&
+        vars.SPEND_CAP_CONFIRMED == 'true' && vars.INCLUDED_QUOTA_USD != ''))
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       OWNER: ${{ github.repository_owner }}
-      SOURCE: ${{ inputs.source }}
+      SOURCE: ${{ github.event_name == 'schedule' && 'real' || inputs.source }}
       SIM_PCT: ${{ inputs.quota_pct }}
       SIM_AGE: ${{ inputs.quota_age_minutes }}
-      VPS_HEALTHY: ${{ inputs.vps_healthy }}
-      APPLY: ${{ inputs.apply }}
+      VPS_HEALTHY: ${{ inputs.vps_healthy || 'true' }}
+      APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Refuse simulated writes
         if: inputs.source == 'simulation' && inputs.apply
         run: |
           echo "::error::source=simulation with apply=true would write routing from made-up quota data. Simulated writes are refused; use source=real (which fails closed until BILLING_TOKEN holds billing read access)."
           exit 1
       - name: Read the real quota
-        if: inputs.source == 'real'
-        id: quota
+        if: env.SOURCE == 'real'
         env:
           GH_TOKEN: ${{ secrets.BILLING_TOKEN }}
           INCLUDED_QUOTA_USD: ${{ vars.INCLUDED_QUOTA_USD }}
           BILLING_ACCOUNT_TYPE: ${{ vars.BILLING_ACCOUNT_TYPE }}
         run: |
-          if reading=$(scripts/read-quota.sh); then
-            pct=${reading%% *}; age=${reading##* }
-            echo "pct=$pct" >> "$GITHUB_OUTPUT"
-            echo "age=$age" >> "$GITHUB_OUTPUT"
-            echo "ok=true" >> "$GITHUB_OUTPUT"
+          if reading=$(scripts/read-quota.sh 2>/dev/null); then
+            printf '%s\n' "$reading" > "$RUNNER_TEMP/quota"
           else
-            echo "::warning::Quota reading unavailable; routing fails closed off GitHub-hosted runners"
-            echo "pct=unknown" >> "$GITHUB_OUTPUT"
-            echo "age=unknown" >> "$GITHUB_OUTPUT"
-            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Quota reading unavailable"
           fi
       - name: Route every opted-in repository
         env:
           GH_TOKEN: ${{ secrets.FALLBACK_TOKEN }}
-          # In real mode a missing/empty reading output is "unknown"
-          # (fail-closed), never the simulation inputs.
-          QUOTA_PCT: ${{ inputs.source == 'real' && steps.quota.outputs.pct != '' && steps.quota.outputs.pct || inputs.source == 'real' && 'unknown' || inputs.quota_pct }}
-          QUOTA_AGE: ${{ inputs.source == 'real' && steps.quota.outputs.age != '' && steps.quota.outputs.age || inputs.source == 'real' && 'unknown' || inputs.quota_age_minutes }}
-          READ_OK: ${{ inputs.source == 'real' && steps.quota.outputs.ok || 'true' }}
           SPEND_CAP_CONFIRMED: ${{ vars.SPEND_CAP_CONFIRMED }}
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN" || { echo '::error::FALLBACK_TOKEN secret is missing'; exit 1; }
           mode=preview
           if [ "$SOURCE" = real ] && [ "$APPLY" = true ]; then mode=apply; fi
-          {
-            echo "Quota routing (mode=$mode, source=$SOURCE, pct=$QUOTA_PCT, age=${QUOTA_AGE}min, vps_healthy=$VPS_HEALTHY, read_ok=$READ_OK)"
-            echo
-            echo "| repository | previous | destination | written |"
-            echo "| --- | --- | --- | --- |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          READ_OK=true
+          if [ "$SOURCE" = real ]; then
+            if ! read -r QUOTA_PCT QUOTA_AGE < "$RUNNER_TEMP/quota" || [ -z "$QUOTA_AGE" ]; then
+              QUOTA_PCT=unknown
+              QUOTA_AGE=unknown
+              READ_OK=false
+            fi
+          else
+            QUOTA_PCT=$SIM_PCT
+            QUOTA_AGE=$SIM_AGE
+          fi
+          echo "Quota routing ($mode, $SOURCE)" >> "$GITHUB_STEP_SUMMARY"
           fail=0
-          for repo in $(gh repo list "$OWNER" --visibility private --no-archived --limit 200 --json nameWithOwner -q '.[].nameWithOwner'); do
+          # Public workflow: never print private repository names or account usage.
+          repos=$(gh repo list "$OWNER" --visibility private --no-archived --limit 200 --json nameWithOwner -q '.[].nameWithOwner' 2>/dev/null)
+          for repo in $repos; do
             [ "$(gh variable get CI_OFFLOAD_POLICY --repo "$repo" 2>/dev/null || true)" = on ] || continue
             current=$(gh variable get CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null || true)
             case "$current" in
@@ -140,7 +143,7 @@ jobs:
             esac
             destination=$(scripts/quota-decision.sh "$QUOTA_PCT" "$QUOTA_AGE" "$VPS_HEALTHY" "$previous")
             if [ "$destination" = github ] && [ "$SPEND_CAP_CONFIRMED" != true ]; then
-              echo "::warning::$repo: spend cap not confirmed (SPEND_CAP_CONFIRMED); hosted routing refused, using VPS"
+              echo "::warning::spend cap not confirmed (SPEND_CAP_CONFIRMED); hosted routing refused, using VPS"
               destination=vps
             fi
             expires=$(( $(date +%s) + 21600 ))
@@ -158,18 +161,17 @@ jobs:
                   else
                     if gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null; then written=yes; else fail=1; fi
                     gh variable delete CI_OFFLOAD_EXPIRES_AT --repo "$repo" 2>/dev/null || true
-                    echo "::warning::$repo: CI_OFFLOAD_VPS_RUNNER unset; cleared CI_OFFLOAD_RUNNER so the repo VPS default labels apply"
+                    echo "::warning::CI_OFFLOAD_VPS_RUNNER unset; cleared CI_OFFLOAD_RUNNER so the repo VPS default labels apply"
                   fi ;;
                 wait)
                   # No dispatch, no rerun: clearing the routing is the whole act.
                   if gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null; then written=yes; else fail=1; fi
                   gh variable delete CI_OFFLOAD_EXPIRES_AT --repo "$repo" 2>/dev/null || true
-                  echo "::warning::$repo: no safe destination; cleared hosted routing (jobs queue on VPS labels)" ;;
+                  echo "::warning::no safe destination; cleared hosted routing (jobs queue on VPS labels)" ;;
               esac
             fi
-            echo "| $repo | $previous | $destination | $written |" >> "$GITHUB_STEP_SUMMARY"
-            echo "$repo: $previous -> $destination (written=$written)"
-          done
+            echo "Destination: $destination (written=$written)" >> "$GITHUB_STEP_SUMMARY"
+          done 2>/dev/null
           if [ "$READ_OK" != true ]; then
             echo "::error::Quota reading failed; opted-in repositories were kept off GitHub-hosted runners, but this run is marked failed until BILLING_TOKEN can read billing. No repository keeps a stale hosted destination because of this failure."
             fail=1

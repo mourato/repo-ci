@@ -131,7 +131,7 @@ test('the quota monitor refuses simulated writes and clears stale hosting', () =
     'every routing write must carry an expiry for consumer-side resolution');
   assert.ok(!text.includes('run rerun') && !text.includes('workflow run'),
     'the monitor must never dispatch or rerun jobs (wait dispatches nothing)');
-  assert.ok(text.includes("inputs.source == 'real' && 'unknown'"),
+  assert.ok(/if .*SOURCE.*real.*?QUOTA_PCT=unknown.*?QUOTA_AGE=unknown.*?READ_OK=false.*?else\s+QUOTA_PCT=\$SIM_PCT/s.test(text),
     'in real mode a missing reading must become unknown, never the simulation inputs');
   const scan = fs.readFileSync(path.join(root, '.github', 'workflows', 'secret-scan.yml'), 'utf8');
   assert.ok(scan.includes("CI_OFFLOAD_POLICY == 'on'") && scan.includes('head.repo.full_name'),
@@ -145,9 +145,49 @@ test('the quota monitor is simulation-only until billing is confirmed', () => {
   const active = fs.readFileSync(file, 'utf8')
     .split('\n')
     .filter((line) => !line.trimStart().startsWith('#'));
-  assert.ok(!active.some((line) => line.trimStart().startsWith('schedule:')),
-    'quota-monitor.yml must not run on a schedule before the spend cap is proven');
+  const guard = active.join(' ').split('route:')[1].split('runs-on:')[0].replace(/\s+/g, ' ').trim();
+  assert.equal(guard, "if: >- github.ref == 'refs/heads/main' && github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.QUOTA_MONITOR_ENABLED == 'true' && vars.SPEND_CAP_CONFIRMED == 'true' && vars.INCLUDED_QUOTA_USD != ''))");
+  assert.ok(active.some(line => line.includes("cron: '17 */4 * * *'")));
+  assert.ok(active.some(line => line.includes("runs-on: ubuntu-latest")));
+  assert.ok(active.some(line => line.includes("github.event_name == 'schedule' && 'real' || inputs.source")));
+  assert.ok(active.some(line => line.includes("github.event_name == 'schedule' || inputs.apply")));
   const text = active.join('\n');
   assert.ok(/apply:[\s\S]*?default:\s*false/.test(text),
     'quota-monitor.yml must default to simulation (apply=false)');
+});
+
+test('real routing never falls back to simulated usage or publishes private details', () => {
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/quota-monitor.yml'), 'utf8');
+  const route = workflow.split('- name: Route every opted-in repository')[1].split('run: |')[1];
+  const mock = `
+    gh() {
+      case "$1 $2" in
+        "repo list") echo owner/private-example ;;
+        "variable get") echo on ;;
+        "variable set") echo "$3=$7" >> "$RUNNER_TEMP/writes" ;;
+        *) return 1 ;;
+      esac
+    }
+  `;
+  for (const [reading, destination, status] of [['84.17 0', 'github', 0], ['85 0', 'vps', 0], ['', 'vps', 1]]) {
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'quota-test-'));
+    try {
+      const summary = path.join(dir, 'summary');
+      fs.writeFileSync(path.join(dir, 'quota'), reading + '\n');
+      const result = require('node:child_process').spawnSync('bash', ['-c', mock + route], {
+        cwd: root, encoding: 'utf8',
+        env: { PATH: process.env.PATH, RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: summary,
+          OWNER: 'owner', SOURCE: 'real', APPLY: 'true', SIM_PCT: '0', SIM_AGE: '0',
+          VPS_HEALTHY: 'true', SPEND_CAP_CONFIRMED: 'true', GH_TOKEN: 'fixture' },
+      });
+      assert.equal(result.status, status, result.stderr);
+      const output = fs.readFileSync(summary, 'utf8') + result.stdout + result.stderr;
+      assert.ok(output.includes('Destination: ' + destination));
+      assert.doesNotMatch(output, /private-example|84\.17/);
+      const writes = fs.readFileSync(path.join(dir, 'writes'), 'utf8');
+      assert.equal(writes.includes('ubuntu-latest'), destination === 'github');
+    } finally {
+      fs.rmSync(dir, { recursive: true });
+    }
+  }
 });

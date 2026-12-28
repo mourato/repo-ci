@@ -130,8 +130,8 @@ Opt in a repository:
    `CI_OFFLOAD_RUNNER` when the policy is on, else the existing
    `CI_RUNNER` logic), as in agent-config's `vps-validate.yml`.
 3. Run `quota-monitor` from the Actions tab with `apply=false` first and
-   read the decision table in the run summary; repeat with `apply=true`
-   only when the table is the one you want. Writes require
+   read the anonymized decisions in the run summary; repeat with `apply=true`
+   only after checking the decisions. Writes require
    `source=real` **and** `apply=true`; `source=simulation` with
    `apply=true` is refused before anything runs, so simulated data can
    never write a variable.
@@ -149,8 +149,15 @@ secret with billing read access (the billing API answered 404 without
 the `user` scope on 2026-12-28, and `FALLBACK_TOKEN` does not hold that
 permission) and `SPEND_CAP_CONFIRMED=true`, the holder's confirmation
 that spending beyond the included quota is blocked — without it a
-hosted destination is downgraded to the VPS. Until those exist there is
-no schedule, and `source=real` fails closed: a failed reading clears
+hosted destination is downgraded to the VPS. The monitor runs on a standard GitHub-hosted Linux runner only in this
+public repository on main. After a successful manual real preview and
+apply, set `QUOTA_MONITOR_ENABLED=true` here to refresh every four hours
+at minute 17 UTC. The scheduled job requires the spend confirmation and
+the included quota. It uses real readings only. Remove the enable flag
+to stop refreshes. Existing decisions expire within six hours.
+The public summary omits private repository names and quota percentages.
+
+In real mode, a failed reading clears
 opted-in repositories off GitHub-hosted runners and ends the run
 failed. Every routing write carries `CI_OFFLOAD_EXPIRES_AT` (6 h);
 consumer `route` jobs (`scripts/resolve-runner.sh` is the canonical
