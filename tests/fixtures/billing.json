@@ -1,0 +1,14 @@
+{
+  "usageItems": [
+    {
+      "product": "Actions",
+      "sku": "actions_linux",
+      "unitType": "MINUTES",
+      "quantity": 1800,
+      "grossAmount": 10.8,
+      "discountAmount": 10.8,
+      "netAmount": 0
+    }
+  ],
+  "fetched_at_epoch": 1798700000
+}

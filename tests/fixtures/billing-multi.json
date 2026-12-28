@@ -1,0 +1,23 @@
+{
+  "usageItems": [
+    {
+      "product": "Actions",
+      "sku": "actions_linux",
+      "unitType": "MINUTES",
+      "quantity": 834,
+      "grossAmount": 5.0,
+      "discountAmount": 5.0,
+      "netAmount": 0
+    },
+    {
+      "product": "Codespaces",
+      "sku": "codespaces_4core",
+      "unitType": "HOURS",
+      "quantity": 10,
+      "grossAmount": 5.2,
+      "discountAmount": 5.2,
+      "netAmount": 0
+    }
+  ],
+  "fetched_at_epoch": 1798700000
+}

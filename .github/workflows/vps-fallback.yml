@@ -8,6 +8,11 @@
 # down: sets CI_RUNNER=["ubuntu-latest"] in each private repo, then cancels and
 #       reruns runs stuck in the queue, which never pick up the new variable.
 # up:   deletes CI_RUNNER, so workflows fall back to their VPS default.
+# Repositories with CI_OFFLOAD_POLICY=on are skipped in both states: the
+# quota monitor owns their routing (CI_OFFLOAD_RUNNER), so recovery can
+# never delete the offload policy and an outage can never force billed
+# GitHub minutes onto a repo whose quota is already exhausted (ADR 0007
+# in agent-config).
 #
 # Needs the FALLBACK_TOKEN secret: a fine-grained token for all of the owner's
 # repositories with Variables and Actions read/write and Metadata read.
@@ -45,6 +50,10 @@ jobs:
           test -n "$GH_TOKEN" || { echo '::error::FALLBACK_TOKEN secret is missing'; exit 1; }
           fail=0
           for repo in $(gh repo list "$OWNER" --visibility private --no-archived --limit 200 --json nameWithOwner -q '.[].nameWithOwner'); do
+            if [ "$(gh variable get CI_OFFLOAD_POLICY --repo "$repo" 2>/dev/null || true)" = on ]; then
+              echo "$repo: skipped (CI_OFFLOAD_POLICY=on; quota monitor owns routing)"
+              continue
+            fi
             if [ "$STATE" = down ]; then
               gh variable set CI_RUNNER --repo "$repo" --body '["ubuntu-latest"]' || { echo "::warning::$repo: variable not set"; fail=1; continue; }
               for id in $(gh run list --repo "$repo" --status queued --limit 50 --json databaseId -q '.[].databaseId'); do

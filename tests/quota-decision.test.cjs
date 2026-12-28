@@ -1,0 +1,153 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const root = path.join(__dirname, '..');
+const script = path.join(root, 'scripts', 'quota-decision.sh');
+
+function decide(pct, age, healthy, previous) {
+  return execFileSync('bash', [script, pct, age, healthy, previous], { encoding: 'utf8' }).trim();
+}
+
+test('hard cut at 85%: below routes to GitHub, at/above never does', () => {
+  assert.equal(decide('84.9', '30', 'true', 'none'), 'github');
+  assert.equal(decide('85', '30', 'true', 'none'), 'vps');
+  assert.equal(decide('87', '30', 'true', 'github'), 'vps');
+  assert.equal(decide('90', '30', 'true', 'github'), 'vps');
+});
+
+test('missing or stale readings fall back to the VPS', () => {
+  assert.equal(decide('', '', 'true', 'github'), 'vps');
+  assert.equal(decide('unknown', 'unknown', 'true', 'github'), 'vps');
+  assert.equal(decide('10', '721', 'true', 'none'), 'vps');
+  assert.equal(decide('10', '720', 'true', 'none'), 'github');
+});
+
+test('VPS down routes to GitHub only with proven quota headroom', () => {
+  assert.equal(decide('10', '30', 'false', 'none'), 'github');
+  assert.equal(decide('95', '30', 'false', 'none'), 'wait');
+  assert.equal(decide('', '', 'false', 'none'), 'wait');
+});
+
+test('a new quota cycle restores GitHub routing', () => {
+  assert.equal(decide('99', '30', 'true', 'github'), 'vps');
+  assert.equal(decide('1', '30', 'true', 'vps'), 'github');
+});
+
+test('read-quota uses gross upper bound, not netAmount (discount covers the quota)', () => {
+  const script = path.join(root, 'scripts', 'read-quota.sh');
+  const fixture = path.join(root, 'tests', 'fixtures', 'billing.json');
+  const env = { ...process.env, INCLUDED_QUOTA_USD: '12' };
+  // Reproduced case: product "Actions" (capital A), gross 10.8 fully
+  // discounted (included quota), netAmount 0 -> 90% of $12, must cut.
+  const out = execFileSync('bash', [script, '--fixture', fixture], {
+    encoding: 'utf8',
+    env: { ...env, NOW_EPOCH: String(1798700000 + 1800) },
+  }).trim();
+  assert.equal(out, '90.00 30');
+  const [pct, age] = out.split(' ');
+  assert.equal(decide(pct, age, 'true', 'github'), 'vps');
+  // All products count toward the upper bound (5.0 + 5.2 of $12 = 85%).
+  const multi = execFileSync('bash', [
+    script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-multi.json'),
+  ], { encoding: 'utf8', env: { ...env, NOW_EPOCH: String(1798700000 + 1800) } }).trim();
+  assert.equal(multi, '85.00 30');
+  // The same main fixture read 13 hours later is stale and must not route to GitHub.
+  const stale = execFileSync('bash', [script, '--fixture', fixture], {
+    encoding: 'utf8',
+    env: { ...env, NOW_EPOCH: String(1798700000 + 13 * 3600) },
+  }).trim().split(' ');
+  assert.equal(decide(stale[0], stale[1], 'true', 'github'), 'vps');
+  // No holder-confirmed included amount -> refuse to answer at all.
+  const withoutIncluded = { ...process.env };
+  delete withoutIncluded.INCLUDED_QUOTA_USD;
+  assert.throws(() => execFileSync('bash', [script, '--fixture', fixture], {
+    encoding: 'utf8', stdio: 'pipe', env: withoutIncluded,
+  }));
+  // An item without grossAmount is insufficient data -> fail closed.
+  assert.throws(() => execFileSync('bash', [
+    script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-broken.json'),
+  ], { encoding: 'utf8', stdio: 'pipe', env }));
+  // An empty usage list is refused, never read as 0%.
+  assert.throws(() => execFileSync('bash', [
+    script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-empty.json'),
+  ], { encoding: 'utf8', stdio: 'pipe', env }));
+});
+
+test('a failed quota read routes fail-closed end to end', () => {
+  const script = path.join(root, 'scripts', 'read-quota.sh');
+  const env = { ...process.env, INCLUDED_QUOTA_USD: '12' };
+  // API/reading failure (broken fixture stands in for a failed call):
+  // the monitor substitutes unknown/unknown, never simulated inputs.
+  assert.throws(() => execFileSync('bash', [
+    script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-broken.json'),
+  ], { encoding: 'utf8', stdio: 'pipe', env }));
+  assert.equal(decide('unknown', 'unknown', 'true', 'github'), 'vps');
+  assert.equal(decide('unknown', 'unknown', 'false', 'github'), 'wait');
+});
+
+test('resolve-runner expires hosted routing and never extends it', () => {
+  const script = path.join(root, 'scripts', 'resolve-runner.sh');
+  const resolve = (env) => execFileSync('bash', [script], {
+    encoding: 'utf8', env: { ...process.env, ...env },
+  }).trim();
+  const base = { VPS_RUNNER_JSON: '["self-hosted","Linux","ARM64"]', NOW_EPOCH: '1000' };
+  // Fresh hosted routing is honored while the pilot is on.
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_OFFLOAD_RUNNER: '["ubuntu-latest"]', CI_OFFLOAD_EXPIRES_AT: '2000' }), '["ubuntu-latest"]');
+  // Expired hosted routing falls back to the VPS labels (monitor stopped
+  // or its write failed: the old destination is never perpetuated).
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_OFFLOAD_RUNNER: '["ubuntu-latest"]', CI_OFFLOAD_EXPIRES_AT: '999' }), '["self-hosted","Linux","ARM64"]');
+  // Missing expiry is not freshness.
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_OFFLOAD_RUNNER: '["ubuntu-latest"]' }), '["self-hosted","Linux","ARM64"]');
+  // While opted in, the legacy CI_RUNNER fallback is never consulted.
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_RUNNER: '["ubuntu-latest"]' }), '["self-hosted","Linux","ARM64"]');
+  // Without the pilot, the legacy fallback keeps today's behavior.
+  assert.equal(resolve({ ...base, CI_RUNNER: '["ubuntu-latest"]' }), '["ubuntu-latest"]');
+  assert.equal(resolve({ ...base }), '["self-hosted","Linux","ARM64"]');
+});
+
+test('the quota monitor refuses simulated writes and clears stale hosting', () => {
+  const file = path.join(root, '.github', 'workflows', 'quota-monitor.yml');
+  const text = fs.readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n');
+  assert.ok(text.includes("inputs.source == 'simulation' && inputs.apply"),
+    'simulation + apply must be refused before any write');
+  assert.ok(!/mode=apply/.test(text.split("mode=preview")[1].split('\n').slice(0, 3).join('\n'))
+    || text.includes('[ "$SOURCE" = real ] && [ "$APPLY" = true ]'),
+    'writes require the real source');
+  assert.ok(text.includes('scripts/read-quota.sh'), 'real mode must read via read-quota.sh');
+  assert.ok(text.includes('variable delete CI_OFFLOAD_RUNNER'),
+    'wait/vps-without-labels must clear the routed variable, not perpetuate hosting');
+  assert.ok(text.includes('READ_OK'), 'a failed reading must be reported, not hidden');
+  assert.ok(text.includes('SPEND_CAP_CONFIRMED'),
+    'hosted routing must require the holder-confirmed spend cap');
+  assert.ok(text.includes('INCLUDED_QUOTA_USD'),
+    'the real reading must require the holder-confirmed included quota (USD)');
+  assert.ok(text.includes('CI_OFFLOAD_EXPIRES_AT'),
+    'every routing write must carry an expiry for consumer-side resolution');
+  assert.ok(!text.includes('run rerun') && !text.includes('workflow run'),
+    'the monitor must never dispatch or rerun jobs (wait dispatches nothing)');
+  assert.ok(text.includes("inputs.source == 'real' && 'unknown'"),
+    'in real mode a missing reading must become unknown, never the simulation inputs');
+  const scan = fs.readFileSync(path.join(root, '.github', 'workflows', 'secret-scan.yml'), 'utf8');
+  assert.ok(scan.includes("CI_OFFLOAD_POLICY == 'on'") && scan.includes('head.repo.full_name'),
+    'secret-scan route must be pilot-only and fork-guarded');
+  assert.ok(scan.includes('needs.route.outputs.runner'),
+    'secret-scan must consume the route job resolution');
+});
+
+test('the quota monitor is simulation-only until billing is confirmed', () => {
+  const file = path.join(root, '.github', 'workflows', 'quota-monitor.yml');
+  const active = fs.readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'));
+  assert.ok(!active.some((line) => line.trimStart().startsWith('schedule:')),
+    'quota-monitor.yml must not run on a schedule before the spend cap is proven');
+  const text = active.join('\n');
+  assert.ok(/apply:[\s\S]*?default:\s*false/.test(text),
+    'quota-monitor.yml must default to simulation (apply=false)');
+});
