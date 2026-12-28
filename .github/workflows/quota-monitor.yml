@@ -101,6 +101,7 @@ jobs:
         if: env.SOURCE == 'real'
         env:
           GH_TOKEN: ${{ secrets.BILLING_TOKEN }}
+          COMPUTE_BASELINE: ${{ secrets.COMPUTE_BASELINE }}
           INCLUDED_QUOTA_USD: ${{ vars.INCLUDED_QUOTA_USD }}
           BILLING_ACCOUNT_TYPE: ${{ vars.BILLING_ACCOUNT_TYPE }}
         run: |
