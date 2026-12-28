@@ -17,6 +17,9 @@ Shared AI workflows for my repositories.
 
 - `vps-fallback.yml`: moves private-repo CI off the VPS while it is down. See
   [VPS fallback](#vps-fallback).
+- `quota-monitor.yml`: routes opted-in repositories by shared Actions quota
+  (simulation only until billing access and the spend cap are confirmed). See
+  [Quota offload pilot](#quota-offload-pilot).
 
 ## Add to a project repo
 
@@ -99,6 +102,51 @@ tab, or `gh workflow run vps-fallback.yml -R mourato/repo-ci -f state=down`.
 GitHub-hosted fallback runners are x86_64 and start clean, while the VPS is
 ARM64 with preinstalled tools. A job that only works on the VPS fails during an
 outage; keep setup steps in the workflow itself.
+
+## Quota offload pilot
+
+Repositories opt in explicitly; everyone else keeps the routing above
+untouched. The pilot is designed in agent-config's
+`docs/adr/0007-actions-quota-offload-pilot.md` (issue #664): below 85% of
+the shared Actions cycle, eligible jobs run on GitHub-hosted runners; in
+the 85–90% band the previous destination stands; at/above it, or when the
+reading is missing or older than 12 hours, jobs run on the VPS; when the
+VPS is down without quota-proven headroom, routing does not change and no
+billed minutes are spent. Repositories with `CI_OFFLOAD_POLICY=on` are
+skipped by `vps-fallback.yml`, so VPS recovery never deletes the offload
+policy and an outage never forces billed minutes past the cap.
+
+Opt in a repository:
+
+1. Set its variables: `CI_OFFLOAD_POLICY=on` and `CI_OFFLOAD_VPS_RUNNER`
+   to that repository's own VPS runner labels as JSON
+   (e.g. `["self-hosted","Linux","ARM64"]`).
+2. Give its workflows the opted-in `runs-on` expression (priority to
+   `CI_OFFLOAD_RUNNER` when the policy is on, else the existing
+   `CI_RUNNER` logic), as in agent-config's `vps-validate.yml`.
+3. Run `quota-monitor` from the Actions tab with `apply=false` first and
+   read the decision table in the run summary; repeat with `apply=true`
+   only when the table is the one you want.
+
+Status: simulation only. A real quota reading needs a credential with
+billing read access — the billing API answered 404 without the `user`
+scope on 2026-12-28 — and activation needs the holder's confirmation
+that spending beyond the included quota is blocked. The workflow
+therefore has no schedule and `source=real` fails closed without writing
+anything. To consult consumption once access exists, read the billing
+API result into the `quota_pct`/`quota_age_minutes` inputs (or wire that
+reading into a periodic dispatch); adjust the reserve by editing the
+85/90/720 constants in `scripts/quota-decision.sh` and, together, in
+agent-config's `scripts/ci_offload.py`.
+
+Diagnosing a stuck queue: check the repository's `CI_OFFLOAD_*` variables
+and the monitor's last summary. A `wait` decision leaves the previous
+runner in place — if that runner is the down VPS, runs queue there by
+design rather than spending. Disable the pilot for one repository with
+`gh variable delete CI_OFFLOAD_POLICY --repo <repo>` and
+`gh variable delete CI_OFFLOAD_RUNNER --repo <repo>`; routing and the
+local full gate return to the pre-pilot behavior immediately, with no
+effect on other repositories.
 
 ## Local validation
 
