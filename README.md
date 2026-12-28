@@ -139,9 +139,12 @@ Opt in a repository:
 Status: real reading implemented, not activated. `scripts/read-quota.sh`
 reads the current billing usage summary API live (tested offline
 against saved fixtures): the included quota is a shared **monetary**
-USD amount, so it sums `netAmount` over `product=actions` items and
-refuses to answer without the holder-confirmed `INCLUDED_QUOTA_USD`
-repository variable. Activation additionally needs a `BILLING_TOKEN`
+USD amount, so it takes a conservative upper bound — `grossAmount`
+summed over all usage items, since `netAmount` is ~0 exactly while the
+included quota covers usage via `discountAmount` (gross 10.8/discount
+10.8/net 0 is 90% of $12, not 0%) — and refuses empty or incomplete
+responses. It also refuses to answer without the holder-confirmed
+`INCLUDED_QUOTA_USD` repository variable. Activation additionally needs a `BILLING_TOKEN`
 secret with billing read access (the billing API answered 404 without
 the `user` scope on 2026-12-28, and `FALLBACK_TOKEN` does not hold that
 permission) and `SPEND_CAP_CONFIRMED=true`, the holder's confirmation

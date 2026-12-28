@@ -112,8 +112,10 @@ jobs:
       - name: Route every opted-in repository
         env:
           GH_TOKEN: ${{ secrets.FALLBACK_TOKEN }}
-          QUOTA_PCT: ${{ inputs.source == 'real' && steps.quota.outputs.pct || inputs.quota_pct }}
-          QUOTA_AGE: ${{ inputs.source == 'real' && steps.quota.outputs.age || inputs.quota_age_minutes }}
+          # In real mode a missing/empty reading output is "unknown"
+          # (fail-closed), never the simulation inputs.
+          QUOTA_PCT: ${{ inputs.source == 'real' && steps.quota.outputs.pct != '' && steps.quota.outputs.pct || inputs.source == 'real' && 'unknown' || inputs.quota_pct }}
+          QUOTA_AGE: ${{ inputs.source == 'real' && steps.quota.outputs.age != '' && steps.quota.outputs.age || inputs.source == 'real' && 'unknown' || inputs.quota_age_minutes }}
           READ_OK: ${{ inputs.source == 'real' && steps.quota.outputs.ok || 'true' }}
           SPEND_CAP_CONFIRMED: ${{ vars.SPEND_CAP_CONFIRMED }}
         run: |

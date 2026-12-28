@@ -12,11 +12,23 @@
 # (GET /users/{username}/settings/billing/usage/summary, or
 # /organizations/{org}/... when BILLING_ACCOUNT_TYPE=org) with GH_TOKEN;
 # that token needs billing read access, which FALLBACK_TOKEN does not
-# hold. The response's usageItems are summed over product=="actions"
-# netAmount (USD). The included amount is NOT in the API response: the
-# holder confirms INCLUDED_QUOTA_USD externally (plan value, see the
-# plan table at docs.github.com/en/billing/concepts/product-billing/
+# hold. The included amount is NOT in the API response: the holder
+# confirms INCLUDED_QUOTA_USD externally (plan value, see the plan
+# table at docs.github.com/en/billing/concepts/product-billing/
 # github-actions) and this script refuses to answer without it.
+#
+# ESTIMATE (conservative upper bound): netAmount does NOT measure
+# included-quota consumption — usage covered by the included amount
+# lands in discountAmount (together with separately-free public
+# usage), so netAmount is ~0 exactly while the quota is being consumed
+# (Actions grossAmount 10.8 / discountAmount 10.8 / netAmount 0 is 90%
+# of a $12 quota, not 0%). We sum grossAmount over ALL usage items —
+# every product that might share the included compute quota, unknown
+# products and any product-name casing included — as an upper bound on
+# eligible gross consumption. Overcounting cuts to the VPS early (safe
+# direction); undercounting would spend. An item without numeric
+# grossAmount, or an empty/missing usageItems list, is insufficient
+# data and fails closed.
 # Age is 0 for a live reading. Fixture mode parses a saved billing
 # response offline (used by the tests); age comes from its
 # fetched_at_epoch vs NOW_EPOCH (default: now). NOW_EPOCH also selects
@@ -59,13 +71,13 @@ try:
 except (ValueError, KeyError):
     sys.exit(1)
 items = data.get("usageItems")
-if included <= 0 or not isinstance(items, list):
+if included <= 0 or not isinstance(items, list) or not items:
     sys.exit(1)
 used_usd = 0.0
 for item in items:
-    if not isinstance(item, dict) or item.get("product") != "actions":
-        continue
-    amount = item.get("netAmount")
+    if not isinstance(item, dict):
+        sys.exit(1)
+    amount = item.get("grossAmount")
     if not isinstance(amount, (int, float)):
         sys.exit(1)
     used_usd += amount

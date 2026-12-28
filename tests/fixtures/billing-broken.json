@@ -1,10 +1,11 @@
 {
   "usageItems": [
     {
-      "product": "actions",
+      "product": "Actions",
       "sku": "actions_linux",
       "unitType": "MINUTES",
-      "quantity": 100
+      "quantity": 100,
+      "netAmount": 0
     }
   ]
 }

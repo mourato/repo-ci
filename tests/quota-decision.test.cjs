@@ -36,17 +36,25 @@ test('a new quota cycle restores GitHub routing', () => {
   assert.equal(decide('1', '30', 'true', 'vps'), 'github');
 });
 
-test('read-quota sums Actions netAmount against the confirmed included quota', () => {
+test('read-quota uses gross upper bound, not netAmount (discount covers the quota)', () => {
   const script = path.join(root, 'scripts', 'read-quota.sh');
   const fixture = path.join(root, 'tests', 'fixtures', 'billing.json');
-  const env = { ...process.env, INCLUDED_QUOTA_USD: '8' };
-  // $6.80 of $8.00 = 85%; the codespaces item must not count.
+  const env = { ...process.env, INCLUDED_QUOTA_USD: '12' };
+  // Reproduced case: product "Actions" (capital A), gross 10.8 fully
+  // discounted (included quota), netAmount 0 -> 90% of $12, must cut.
   const out = execFileSync('bash', [script, '--fixture', fixture], {
     encoding: 'utf8',
     env: { ...env, NOW_EPOCH: String(1798700000 + 1800) },
   }).trim();
-  assert.equal(out, '85.00 30');
-  // The same fixture read 13 hours later is stale and must not route to GitHub.
+  assert.equal(out, '90.00 30');
+  const [pct, age] = out.split(' ');
+  assert.equal(decide(pct, age, 'true', 'github'), 'vps');
+  // All products count toward the upper bound (5.0 + 5.2 of $12 = 85%).
+  const multi = execFileSync('bash', [
+    script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-multi.json'),
+  ], { encoding: 'utf8', env: { ...env, NOW_EPOCH: String(1798700000 + 1800) } }).trim();
+  assert.equal(multi, '85.00 30');
+  // The same main fixture read 13 hours later is stale and must not route to GitHub.
   const stale = execFileSync('bash', [script, '--fixture', fixture], {
     encoding: 'utf8',
     env: { ...env, NOW_EPOCH: String(1798700000 + 13 * 3600) },
@@ -58,10 +66,26 @@ test('read-quota sums Actions netAmount against the confirmed included quota', (
   assert.throws(() => execFileSync('bash', [script, '--fixture', fixture], {
     encoding: 'utf8', stdio: 'pipe', env: withoutIncluded,
   }));
-  // An Actions item without netAmount is insufficient data -> fail closed.
+  // An item without grossAmount is insufficient data -> fail closed.
   assert.throws(() => execFileSync('bash', [
     script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-broken.json'),
   ], { encoding: 'utf8', stdio: 'pipe', env }));
+  // An empty usage list is refused, never read as 0%.
+  assert.throws(() => execFileSync('bash', [
+    script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-empty.json'),
+  ], { encoding: 'utf8', stdio: 'pipe', env }));
+});
+
+test('a failed quota read routes fail-closed end to end', () => {
+  const script = path.join(root, 'scripts', 'read-quota.sh');
+  const env = { ...process.env, INCLUDED_QUOTA_USD: '12' };
+  // API/reading failure (broken fixture stands in for a failed call):
+  // the monitor substitutes unknown/unknown, never simulated inputs.
+  assert.throws(() => execFileSync('bash', [
+    script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-broken.json'),
+  ], { encoding: 'utf8', stdio: 'pipe', env }));
+  assert.equal(decide('unknown', 'unknown', 'true', 'github'), 'vps');
+  assert.equal(decide('unknown', 'unknown', 'false', 'github'), 'wait');
 });
 
 test('resolve-runner expires hosted routing and never extends it', () => {
@@ -107,6 +131,13 @@ test('the quota monitor refuses simulated writes and clears stale hosting', () =
     'every routing write must carry an expiry for consumer-side resolution');
   assert.ok(!text.includes('run rerun') && !text.includes('workflow run'),
     'the monitor must never dispatch or rerun jobs (wait dispatches nothing)');
+  assert.ok(text.includes("inputs.source == 'real' && 'unknown'"),
+    'in real mode a missing reading must become unknown, never the simulation inputs');
+  const scan = fs.readFileSync(path.join(root, '.github', 'workflows', 'secret-scan.yml'), 'utf8');
+  assert.ok(scan.includes("CI_OFFLOAD_POLICY == 'on'") && scan.includes('head.repo.full_name'),
+    'secret-scan route must be pilot-only and fork-guarded');
+  assert.ok(scan.includes('needs.route.outputs.runner'),
+    'secret-scan must consume the route job resolution');
 });
 
 test('the quota monitor is simulation-only until billing is confirmed', () => {
