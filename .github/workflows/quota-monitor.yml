@@ -6,15 +6,22 @@
 # source=simulation with apply=true fails the run before anything else.
 #
 # Real mode reads the quota via scripts/read-quota.sh from the billing
-# API, using the BILLING_TOKEN secret, which needs billing read access
-# (the billing API answered 404 without the `user` scope on 2026-12-28,
-# and FALLBACK_TOKEN does not hold billing permission). Until that
-# secret exists the read fails and the monitor fails closed: every
-# opted-in repository is routed OFF GitHub-hosted runners (destination
-# vps/wait clears CI_OFFLOAD_RUNNER below) and the run ends failed so
-# the broken reading is visible. There is deliberately no schedule yet;
-# add one only after billing access exists and the holder has confirmed
-# that spending beyond the included quota is blocked.
+# usage summary API, using the BILLING_TOKEN secret, which needs billing
+# read access (the billing API answered 404 without the `user` scope on
+# 2026-12-28, and FALLBACK_TOKEN does not hold billing permission). The
+# included quota is monetary and shared: the holder confirms its USD
+# value in the INCLUDED_QUOTA_USD repository variable (plan table in
+# GitHub's Actions billing docs); without it the reading refuses.
+# Hosted routing additionally requires the holder's SPEND_CAP_CONFIRMED
+# repository variable to read "true" (spending beyond the included
+# quota is effectively blocked); until then a github destination is
+# downgraded to the VPS. Every CI_OFFLOAD_RUNNER write carries a
+# CI_OFFLOAD_EXPIRES_AT sibling (6 h): consumer `route` jobs resolve
+# expired routing to their VPS labels, so a stopped monitor or a failed
+# write can never perpetuate a hosted destination. Until the token, the
+# two variables and the spend confirmation exist there is no schedule
+# and the monitor fails closed: opted-in repositories are routed OFF
+# GitHub-hosted runners and the run ends failed.
 #
 # For each private repository with CI_OFFLOAD_POLICY=on, the destination
 # comes from scripts/quota-decision.sh (hard cut at 85%, stale >12h or
@@ -88,6 +95,8 @@ jobs:
         id: quota
         env:
           GH_TOKEN: ${{ secrets.BILLING_TOKEN }}
+          INCLUDED_QUOTA_USD: ${{ vars.INCLUDED_QUOTA_USD }}
+          BILLING_ACCOUNT_TYPE: ${{ vars.BILLING_ACCOUNT_TYPE }}
         run: |
           if reading=$(scripts/read-quota.sh); then
             pct=${reading%% *}; age=${reading##* }
@@ -106,6 +115,7 @@ jobs:
           QUOTA_PCT: ${{ inputs.source == 'real' && steps.quota.outputs.pct || inputs.quota_pct }}
           QUOTA_AGE: ${{ inputs.source == 'real' && steps.quota.outputs.age || inputs.quota_age_minutes }}
           READ_OK: ${{ inputs.source == 'real' && steps.quota.outputs.ok || 'true' }}
+          SPEND_CAP_CONFIRMED: ${{ vars.SPEND_CAP_CONFIRMED }}
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN" || { echo '::error::FALLBACK_TOKEN secret is missing'; exit 1; }
@@ -127,21 +137,31 @@ jobs:
               *) previous=vps ;;
             esac
             destination=$(scripts/quota-decision.sh "$QUOTA_PCT" "$QUOTA_AGE" "$VPS_HEALTHY" "$previous")
+            if [ "$destination" = github ] && [ "$SPEND_CAP_CONFIRMED" != true ]; then
+              echo "::warning::$repo: spend cap not confirmed (SPEND_CAP_CONFIRMED); hosted routing refused, using VPS"
+              destination=vps
+            fi
+            expires=$(( $(date +%s) + 21600 ))
             written=no
             if [ "$mode" = apply ]; then
               case "$destination" in
                 github)
-                  gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body '["ubuntu-latest"]' && written=yes || fail=1 ;;
+                  if gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body '["ubuntu-latest"]' \
+                    && gh variable set CI_OFFLOAD_EXPIRES_AT --repo "$repo" --body "$expires"; then written=yes; else fail=1; fi ;;
                 vps)
                   vps_runner=$(gh variable get CI_OFFLOAD_VPS_RUNNER --repo "$repo" 2>/dev/null || true)
                   if [ -n "$vps_runner" ]; then
-                    gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body "$vps_runner" && written=yes || fail=1
+                    if gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body "$vps_runner" \
+                      && gh variable set CI_OFFLOAD_EXPIRES_AT --repo "$repo" --body "$expires"; then written=yes; else fail=1; fi
                   else
-                    gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null && written=yes || fail=1
+                    if gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null; then written=yes; else fail=1; fi
+                    gh variable delete CI_OFFLOAD_EXPIRES_AT --repo "$repo" 2>/dev/null || true
                     echo "::warning::$repo: CI_OFFLOAD_VPS_RUNNER unset; cleared CI_OFFLOAD_RUNNER so the repo VPS default labels apply"
                   fi ;;
                 wait)
-                  gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null && written=yes || fail=1
+                  # No dispatch, no rerun: clearing the routing is the whole act.
+                  if gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null; then written=yes; else fail=1; fi
+                  gh variable delete CI_OFFLOAD_EXPIRES_AT --repo "$repo" 2>/dev/null || true
                   echo "::warning::$repo: no safe destination; cleared hosted routing (jobs queue on VPS labels)" ;;
               esac
             fi

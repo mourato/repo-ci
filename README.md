@@ -137,17 +137,24 @@ Opt in a repository:
    never write a variable.
 
 Status: real reading implemented, not activated. `scripts/read-quota.sh`
-reads the billing API live (tested offline against saved fixtures) but
-needs a `BILLING_TOKEN` secret with billing read access — the billing
-API answered 404 without the `user` scope on 2026-12-28, and
-`FALLBACK_TOKEN` does not hold that permission — plus the holder's
-confirmation that spending beyond the included quota is blocked. Until
-both exist there is no schedule, and `source=real` fails closed: a
-failed reading clears opted-in repositories off GitHub-hosted runners
-and ends the run failed, so no stale hosted destination survives a
-broken reading. Adjust the reserve by editing the 85/720 constants in
-`scripts/quota-decision.sh` and, together, in agent-config's
-`scripts/ci_offload.py`.
+reads the current billing usage summary API live (tested offline
+against saved fixtures): the included quota is a shared **monetary**
+USD amount, so it sums `netAmount` over `product=actions` items and
+refuses to answer without the holder-confirmed `INCLUDED_QUOTA_USD`
+repository variable. Activation additionally needs a `BILLING_TOKEN`
+secret with billing read access (the billing API answered 404 without
+the `user` scope on 2026-12-28, and `FALLBACK_TOKEN` does not hold that
+permission) and `SPEND_CAP_CONFIRMED=true`, the holder's confirmation
+that spending beyond the included quota is blocked — without it a
+hosted destination is downgraded to the VPS. Until those exist there is
+no schedule, and `source=real` fails closed: a failed reading clears
+opted-in repositories off GitHub-hosted runners and ends the run
+failed. Every routing write carries `CI_OFFLOAD_EXPIRES_AT` (6 h);
+consumer `route` jobs (`scripts/resolve-runner.sh` is the canonical
+logic) resolve expired routing to the VPS labels, so a stopped monitor
+or a failed write never perpetuates hosting. Adjust the reserve by
+editing the 85/720 constants in `scripts/quota-decision.sh` and,
+together, in agent-config's `scripts/ci_offload.py`.
 
 Diagnosing a stuck queue: check the repository's `CI_OFFLOAD_*` variables
 and the monitor's last summary. A `wait` decision clears

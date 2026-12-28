@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 # Usage: read-quota.sh [--fixture FILE]
 #
-# Prints "<pct> <age_minutes>" for the shared Actions quota, or exits 1
-# with nothing on stdout when the reading is unavailable or malformed.
-# Fail-closed is the point: quota-monitor treats any failure as
-# "unknown" and routes opted-in repositories off GitHub-hosted runners.
+# Prints "<pct> <age_minutes>": the percentage of the account's included
+# Actions compute quota (a MONETARY amount, shared across products)
+# already consumed in the current cycle, or exits 1 with nothing on
+# stdout when the reading is unavailable or insufficient. Fail-closed
+# is the point: quota-monitor treats any failure as "unknown" and
+# routes opted-in repositories off GitHub-hosted runners.
 #
-# Live mode calls the billing API (users/$OWNER/settings/billing/actions)
-# with GH_TOKEN; that token needs billing read access, which the
-# FALLBACK_TOKEN does not hold. Age is 0 for a live reading. Fixture
-# mode parses a saved billing response offline (used by the tests);
-# age comes from its fetched_at_epoch vs NOW_EPOCH (default: now).
+# Live mode reads the billing usage summary API
+# (GET /users/{username}/settings/billing/usage/summary, or
+# /organizations/{org}/... when BILLING_ACCOUNT_TYPE=org) with GH_TOKEN;
+# that token needs billing read access, which FALLBACK_TOKEN does not
+# hold. The response's usageItems are summed over product=="actions"
+# netAmount (USD). The included amount is NOT in the API response: the
+# holder confirms INCLUDED_QUOTA_USD externally (plan value, see the
+# plan table at docs.github.com/en/billing/concepts/product-billing/
+# github-actions) and this script refuses to answer without it.
+# Age is 0 for a live reading. Fixture mode parses a saved billing
+# response offline (used by the tests); age comes from its
+# fetched_at_epoch vs NOW_EPOCH (default: now). NOW_EPOCH also selects
+# the year/month queried live.
 set -euo pipefail
 
 fixture=''
@@ -20,30 +30,46 @@ if [[ ${1:-} == --fixture ]]; then
 fi
 now=${NOW_EPOCH:-$(date +%s)}
 
+: "${INCLUDED_QUOTA_USD:?INCLUDED_QUOTA_USD (holder-confirmed included quota, USD) is required}" >&2
+
 if [[ -n $fixture ]]; then
   json=$(cat "$fixture")
 else
   : "${OWNER:?OWNER is required for a live billing reading}" >&2
-  json=$(gh api "users/$OWNER/settings/billing/actions") \
+  read -r year month <<< "$(python3 -c '
+import datetime, sys
+moment = datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc)
+print(moment.year, moment.month)' "$now")"
+  account_type=${BILLING_ACCOUNT_TYPE:-user}
+  if [[ $account_type == org ]]; then
+    endpoint="organizations/$OWNER/settings/billing/usage/summary"
+  else
+    endpoint="users/$OWNER/settings/billing/usage/summary"
+  fi
+  json=$(gh api "$endpoint?year=$year&month=$month") \
     || { echo 'read-quota: billing API read failed' >&2; exit 1; }
 fi
 
 printf '%s' "$json" | python3 -c '
-import json, sys
+import json, os, sys
 now = int(sys.argv[1])
 try:
+    included = float(os.environ["INCLUDED_QUOTA_USD"])
     data = json.load(sys.stdin)
-except ValueError:
+except (ValueError, KeyError):
     sys.exit(1)
-included = data.get("includedMinutes")
-used = data.get("totalMinutesUsed")
-if used is None and isinstance(data.get("minutesUsedBreakdown"), list):
-    used = sum(entry.get("minutesUsed", 0) for entry in data["minutesUsedBreakdown"]
-               if isinstance(entry, dict))
-if not isinstance(included, (int, float)) or included <= 0 \
-        or not isinstance(used, (int, float)):
+items = data.get("usageItems")
+if included <= 0 or not isinstance(items, list):
     sys.exit(1)
+used_usd = 0.0
+for item in items:
+    if not isinstance(item, dict) or item.get("product") != "actions":
+        continue
+    amount = item.get("netAmount")
+    if not isinstance(amount, (int, float)):
+        sys.exit(1)
+    used_usd += amount
 fetched = data.get("fetched_at_epoch")
 age_minutes = 0 if fetched is None else max(0, (now - int(fetched)) // 60)
-print(f"{used * 100.0 / included:.2f} {age_minutes}")
-' "$now" || { echo 'read-quota: billing response malformed' >&2; exit 1; }
+print(f"{used_usd * 100.0 / included:.2f} {age_minutes}")
+' "$now" || { echo 'read-quota: billing response insufficient' >&2; exit 1; }

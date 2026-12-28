@@ -36,24 +36,52 @@ test('a new quota cycle restores GitHub routing', () => {
   assert.equal(decide('1', '30', 'true', 'vps'), 'github');
 });
 
-test('read-quota parses a saved billing response into pct and age', () => {
+test('read-quota sums Actions netAmount against the confirmed included quota', () => {
   const script = path.join(root, 'scripts', 'read-quota.sh');
   const fixture = path.join(root, 'tests', 'fixtures', 'billing.json');
+  const env = { ...process.env, INCLUDED_QUOTA_USD: '8' };
+  // $6.80 of $8.00 = 85%; the codespaces item must not count.
   const out = execFileSync('bash', [script, '--fixture', fixture], {
     encoding: 'utf8',
-    env: { ...process.env, NOW_EPOCH: String(1798700000 + 1800) },
+    env: { ...env, NOW_EPOCH: String(1798700000 + 1800) },
   }).trim();
   assert.equal(out, '85.00 30');
   // The same fixture read 13 hours later is stale and must not route to GitHub.
   const stale = execFileSync('bash', [script, '--fixture', fixture], {
     encoding: 'utf8',
-    env: { ...process.env, NOW_EPOCH: String(1798700000 + 13 * 3600) },
+    env: { ...env, NOW_EPOCH: String(1798700000 + 13 * 3600) },
   }).trim().split(' ');
   assert.equal(decide(stale[0], stale[1], 'true', 'github'), 'vps');
-  // A malformed response (no includedMinutes) fails closed: no output, exit 1.
+  // No holder-confirmed included amount -> refuse to answer at all.
+  const withoutIncluded = { ...process.env };
+  delete withoutIncluded.INCLUDED_QUOTA_USD;
+  assert.throws(() => execFileSync('bash', [script, '--fixture', fixture], {
+    encoding: 'utf8', stdio: 'pipe', env: withoutIncluded,
+  }));
+  // An Actions item without netAmount is insufficient data -> fail closed.
   assert.throws(() => execFileSync('bash', [
     script, '--fixture', path.join(root, 'tests', 'fixtures', 'billing-broken.json'),
-  ], { encoding: 'utf8', stdio: 'pipe' }));
+  ], { encoding: 'utf8', stdio: 'pipe', env }));
+});
+
+test('resolve-runner expires hosted routing and never extends it', () => {
+  const script = path.join(root, 'scripts', 'resolve-runner.sh');
+  const resolve = (env) => execFileSync('bash', [script], {
+    encoding: 'utf8', env: { ...process.env, ...env },
+  }).trim();
+  const base = { VPS_RUNNER_JSON: '["self-hosted","Linux","ARM64"]', NOW_EPOCH: '1000' };
+  // Fresh hosted routing is honored while the pilot is on.
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_OFFLOAD_RUNNER: '["ubuntu-latest"]', CI_OFFLOAD_EXPIRES_AT: '2000' }), '["ubuntu-latest"]');
+  // Expired hosted routing falls back to the VPS labels (monitor stopped
+  // or its write failed: the old destination is never perpetuated).
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_OFFLOAD_RUNNER: '["ubuntu-latest"]', CI_OFFLOAD_EXPIRES_AT: '999' }), '["self-hosted","Linux","ARM64"]');
+  // Missing expiry is not freshness.
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_OFFLOAD_RUNNER: '["ubuntu-latest"]' }), '["self-hosted","Linux","ARM64"]');
+  // While opted in, the legacy CI_RUNNER fallback is never consulted.
+  assert.equal(resolve({ ...base, CI_OFFLOAD_POLICY: 'on', CI_RUNNER: '["ubuntu-latest"]' }), '["self-hosted","Linux","ARM64"]');
+  // Without the pilot, the legacy fallback keeps today's behavior.
+  assert.equal(resolve({ ...base, CI_RUNNER: '["ubuntu-latest"]' }), '["ubuntu-latest"]');
+  assert.equal(resolve({ ...base }), '["self-hosted","Linux","ARM64"]');
 });
 
 test('the quota monitor refuses simulated writes and clears stale hosting', () => {
@@ -71,6 +99,14 @@ test('the quota monitor refuses simulated writes and clears stale hosting', () =
   assert.ok(text.includes('variable delete CI_OFFLOAD_RUNNER'),
     'wait/vps-without-labels must clear the routed variable, not perpetuate hosting');
   assert.ok(text.includes('READ_OK'), 'a failed reading must be reported, not hidden');
+  assert.ok(text.includes('SPEND_CAP_CONFIRMED'),
+    'hosted routing must require the holder-confirmed spend cap');
+  assert.ok(text.includes('INCLUDED_QUOTA_USD'),
+    'the real reading must require the holder-confirmed included quota (USD)');
+  assert.ok(text.includes('CI_OFFLOAD_EXPIRES_AT'),
+    'every routing write must carry an expiry for consumer-side resolution');
+  assert.ok(!text.includes('run rerun') && !text.includes('workflow run'),
+    'the monitor must never dispatch or rerun jobs (wait dispatches nothing)');
 });
 
 test('the quota monitor is simulation-only until billing is confirmed', () => {
