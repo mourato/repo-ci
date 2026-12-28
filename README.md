@@ -107,14 +107,19 @@ outage; keep setup steps in the workflow itself.
 
 Repositories opt in explicitly; everyone else keeps the routing above
 untouched. The pilot is designed in agent-config's
-`docs/adr/0007-actions-quota-offload-pilot.md` (issue #664): below 85% of
-the shared Actions cycle, eligible jobs run on GitHub-hosted runners; in
-the 85–90% band the previous destination stands; at/above it, or when the
-reading is missing or older than 12 hours, jobs run on the VPS; when the
-VPS is down without quota-proven headroom, routing does not change and no
-billed minutes are spent. Repositories with `CI_OFFLOAD_POLICY=on` are
-skipped by `vps-fallback.yml`, so VPS recovery never deletes the offload
-policy and an outage never forces billed minutes past the cap.
+`docs/adr/0007-actions-quota-offload-pilot.md` (issue #664): strictly
+below 85% of the shared Actions cycle, eligible jobs run on
+GitHub-hosted runners; at/above 85% (hard cut, no hysteresis), or when
+the reading is missing, unreadable, or older than 12 hours, jobs run on
+the VPS; when the VPS is down without quota-proven headroom (`wait`),
+jobs queue on the VPS labels and no billed minutes are spent.
+Repositories with `CI_OFFLOAD_POLICY=on` are skipped by
+`vps-fallback.yml`, so VPS recovery never deletes the offload policy
+and an outage never forces billed minutes past the cap. While opted
+in, consumer workflows never read the legacy `CI_RUNNER` variable:
+routing comes from `CI_OFFLOAD_RUNNER` with the repo's VPS labels as
+default, so a stale hosted destination cannot be perpetuated. Fork PRs
+never run on the self-hosted runner.
 
 Opt in a repository:
 
@@ -126,23 +131,29 @@ Opt in a repository:
    `CI_RUNNER` logic), as in agent-config's `vps-validate.yml`.
 3. Run `quota-monitor` from the Actions tab with `apply=false` first and
    read the decision table in the run summary; repeat with `apply=true`
-   only when the table is the one you want.
+   only when the table is the one you want. Writes require
+   `source=real` **and** `apply=true`; `source=simulation` with
+   `apply=true` is refused before anything runs, so simulated data can
+   never write a variable.
 
-Status: simulation only. A real quota reading needs a credential with
-billing read access — the billing API answered 404 without the `user`
-scope on 2026-12-28 — and activation needs the holder's confirmation
-that spending beyond the included quota is blocked. The workflow
-therefore has no schedule and `source=real` fails closed without writing
-anything. To consult consumption once access exists, read the billing
-API result into the `quota_pct`/`quota_age_minutes` inputs (or wire that
-reading into a periodic dispatch); adjust the reserve by editing the
-85/90/720 constants in `scripts/quota-decision.sh` and, together, in
-agent-config's `scripts/ci_offload.py`.
+Status: real reading implemented, not activated. `scripts/read-quota.sh`
+reads the billing API live (tested offline against saved fixtures) but
+needs a `BILLING_TOKEN` secret with billing read access — the billing
+API answered 404 without the `user` scope on 2026-12-28, and
+`FALLBACK_TOKEN` does not hold that permission — plus the holder's
+confirmation that spending beyond the included quota is blocked. Until
+both exist there is no schedule, and `source=real` fails closed: a
+failed reading clears opted-in repositories off GitHub-hosted runners
+and ends the run failed, so no stale hosted destination survives a
+broken reading. Adjust the reserve by editing the 85/720 constants in
+`scripts/quota-decision.sh` and, together, in agent-config's
+`scripts/ci_offload.py`.
 
 Diagnosing a stuck queue: check the repository's `CI_OFFLOAD_*` variables
-and the monitor's last summary. A `wait` decision leaves the previous
-runner in place — if that runner is the down VPS, runs queue there by
-design rather than spending. Disable the pilot for one repository with
+and the monitor's last summary. A `wait` decision clears
+`CI_OFFLOAD_RUNNER`, so runs queue on the VPS labels by design rather
+than spending — including when the previous destination was
+GitHub-hosted. Disable the pilot for one repository with
 `gh variable delete CI_OFFLOAD_POLICY --repo <repo>` and
 `gh variable delete CI_OFFLOAD_RUNNER --repo <repo>`; routing and the
 local full gate return to the pre-pilot behavior immediately, with no

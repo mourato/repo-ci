@@ -1,38 +1,51 @@
 # Routes opted-in repositories between the VPS and GitHub-hosted runners
 # by shared Actions quota (agent-config ADR 0007, issue #664).
 #
-# SIMULATION ONLY for now: a real quota reading needs billing access
-# (the billing API answered 404 without the `user` scope on 2026-12-28)
-# and activation needs the holder's confirmation that spending beyond
-# the included quota is blocked. Until both exist there is deliberately
-# no schedule below; dispatch by hand with simulation inputs, and only
-# with apply=true does it write variables.
+# Writes happen only in one combination: source=real AND apply=true.
+# Simulation inputs can never write a variable — asking for
+# source=simulation with apply=true fails the run before anything else.
 #
-# For each private repository with CI_OFFLOAD_POLICY=on it reads the
-# previous CI_OFFLOAD_RUNNER (hysteresis), decides via
-# scripts/quota-decision.sh, and on apply writes CI_OFFLOAD_RUNNER:
-#   github -> ["ubuntu-latest"]
-#   vps    -> the repo's own CI_OFFLOAD_VPS_RUNNER variable (labels are
-#             per-repository; a repo without it is skipped, never guessed)
-#   wait   -> no write; the previous routing stands and the summary says why
+# Real mode reads the quota via scripts/read-quota.sh from the billing
+# API, using the BILLING_TOKEN secret, which needs billing read access
+# (the billing API answered 404 without the `user` scope on 2026-12-28,
+# and FALLBACK_TOKEN does not hold billing permission). Until that
+# secret exists the read fails and the monitor fails closed: every
+# opted-in repository is routed OFF GitHub-hosted runners (destination
+# vps/wait clears CI_OFFLOAD_RUNNER below) and the run ends failed so
+# the broken reading is visible. There is deliberately no schedule yet;
+# add one only after billing access exists and the holder has confirmed
+# that spending beyond the included quota is blocked.
+#
+# For each private repository with CI_OFFLOAD_POLICY=on, the destination
+# comes from scripts/quota-decision.sh (hard cut at 85%, stale >12h or
+# unreadable counts as unavailable):
+#   github -> set CI_OFFLOAD_RUNNER=["ubuntu-latest"]
+#   vps    -> set CI_OFFLOAD_RUNNER to the repo's CI_OFFLOAD_VPS_RUNNER
+#             variable; unset there means delete CI_OFFLOAD_RUNNER, so
+#             consumer workflows resolve to their own VPS labels
+#   wait   -> delete CI_OFFLOAD_RUNNER (same VPS-label resolution:
+#             jobs queue on the VPS instead of spending; never a stale
+#             hosted destination, never the legacy CI_RUNNER fallback)
+# Consumer workflows of opted-in repos read CI_OFFLOAD_RUNNER with their
+# VPS labels as default and ignore CI_RUNNER entirely while opted in.
 # Repositories without CI_OFFLOAD_POLICY=on are never touched.
-# Needs the FALLBACK_TOKEN secret (Variables and Actions read/write).
+# Needs FALLBACK_TOKEN (Variables and Actions read/write) for routing.
 name: quota-monitor
 
 on:
   workflow_dispatch:
     inputs:
       source:
-        description: Quota source (real fails closed until billing access exists)
+        description: Quota source (simulation can preview but never write)
         type: choice
         options: [simulation, real]
         default: simulation
       quota_pct:
-        description: Quota used this cycle, percent (simulation only)
+        description: Quota used this cycle, percent (simulation preview only)
         type: string
         default: '0'
       quota_age_minutes:
-        description: Age of the quota reading, minutes (simulation only)
+        description: Age of the quota reading, minutes (simulation preview only)
         type: string
         default: '0'
       vps_healthy:
@@ -41,7 +54,7 @@ on:
         options: ['true', 'false']
         default: 'true'
       apply:
-        description: "Write CI_OFFLOAD_RUNNER variables (default: simulation only)"
+        description: "Write routing variables (real source only; simulation refuses)"
         type: boolean
         default: false
 
@@ -57,31 +70,54 @@ jobs:
     runs-on: ["self-hosted", "vps"]
     timeout-minutes: 10
     env:
-      GH_TOKEN: ${{ secrets.FALLBACK_TOKEN }}
       OWNER: ${{ github.repository_owner }}
       SOURCE: ${{ inputs.source }}
-      QUOTA_PCT: ${{ inputs.quota_pct }}
-      QUOTA_AGE: ${{ inputs.quota_age_minutes }}
+      SIM_PCT: ${{ inputs.quota_pct }}
+      SIM_AGE: ${{ inputs.quota_age_minutes }}
       VPS_HEALTHY: ${{ inputs.vps_healthy }}
       APPLY: ${{ inputs.apply }}
     steps:
       - uses: actions/checkout@v6
-      - name: Fail closed on a real reading until billing access exists
-        if: inputs.source == 'real'
+      - name: Refuse simulated writes
+        if: inputs.source == 'simulation' && inputs.apply
         run: |
-          echo "::error::Real quota reading is not configured: the billing API needs a credential with billing read access, which this repo does not hold yet (404 without the user scope, 2026-12-28). No variable was written. Run with source=simulation."
+          echo "::error::source=simulation with apply=true would write routing from made-up quota data. Simulated writes are refused; use source=real (which fails closed until BILLING_TOKEN holds billing read access)."
           exit 1
+      - name: Read the real quota
+        if: inputs.source == 'real'
+        id: quota
+        env:
+          GH_TOKEN: ${{ secrets.BILLING_TOKEN }}
+        run: |
+          if reading=$(scripts/read-quota.sh); then
+            pct=${reading%% *}; age=${reading##* }
+            echo "pct=$pct" >> "$GITHUB_OUTPUT"
+            echo "age=$age" >> "$GITHUB_OUTPUT"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Quota reading unavailable; routing fails closed off GitHub-hosted runners"
+            echo "pct=unknown" >> "$GITHUB_OUTPUT"
+            echo "age=unknown" >> "$GITHUB_OUTPUT"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Route every opted-in repository
+        env:
+          GH_TOKEN: ${{ secrets.FALLBACK_TOKEN }}
+          QUOTA_PCT: ${{ inputs.source == 'real' && steps.quota.outputs.pct || inputs.quota_pct }}
+          QUOTA_AGE: ${{ inputs.source == 'real' && steps.quota.outputs.age || inputs.quota_age_minutes }}
+          READ_OK: ${{ inputs.source == 'real' && steps.quota.outputs.ok || 'true' }}
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN" || { echo '::error::FALLBACK_TOKEN secret is missing'; exit 1; }
-          mode=simulation; [ "$APPLY" = true ] && mode=apply
+          mode=preview
+          if [ "$SOURCE" = real ] && [ "$APPLY" = true ]; then mode=apply; fi
           {
-            echo "Quota routing ($mode, source=$SOURCE, pct=$QUOTA_PCT, age=${QUOTA_AGE}min, vps_healthy=$VPS_HEALTHY)"
+            echo "Quota routing (mode=$mode, source=$SOURCE, pct=$QUOTA_PCT, age=${QUOTA_AGE}min, vps_healthy=$VPS_HEALTHY, read_ok=$READ_OK)"
             echo
             echo "| repository | previous | destination | written |"
             echo "| --- | --- | --- | --- |"
           } >> "$GITHUB_STEP_SUMMARY"
+          fail=0
           for repo in $(gh repo list "$OWNER" --visibility private --no-archived --limit 200 --json nameWithOwner -q '.[].nameWithOwner'); do
             [ "$(gh variable get CI_OFFLOAD_POLICY --repo "$repo" 2>/dev/null || true)" = on ] || continue
             current=$(gh variable get CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null || true)
@@ -95,18 +131,25 @@ jobs:
             if [ "$mode" = apply ]; then
               case "$destination" in
                 github)
-                  gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body '["ubuntu-latest"]' && written=yes ;;
+                  gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body '["ubuntu-latest"]' && written=yes || fail=1 ;;
                 vps)
                   vps_runner=$(gh variable get CI_OFFLOAD_VPS_RUNNER --repo "$repo" 2>/dev/null || true)
                   if [ -n "$vps_runner" ]; then
-                    gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body "$vps_runner" && written=yes
+                    gh variable set CI_OFFLOAD_RUNNER --repo "$repo" --body "$vps_runner" && written=yes || fail=1
                   else
-                    echo "::warning::$repo: CI_OFFLOAD_VPS_RUNNER is unset; destination vps not written"
+                    gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null && written=yes || fail=1
+                    echo "::warning::$repo: CI_OFFLOAD_VPS_RUNNER unset; cleared CI_OFFLOAD_RUNNER so the repo VPS default labels apply"
                   fi ;;
                 wait)
-                  echo "::warning::$repo: no safe destination; keeping previous routing" ;;
+                  gh variable delete CI_OFFLOAD_RUNNER --repo "$repo" 2>/dev/null && written=yes || fail=1
+                  echo "::warning::$repo: no safe destination; cleared hosted routing (jobs queue on VPS labels)" ;;
               esac
             fi
             echo "| $repo | $previous | $destination | $written |" >> "$GITHUB_STEP_SUMMARY"
             echo "$repo: $previous -> $destination (written=$written)"
           done
+          if [ "$READ_OK" != true ]; then
+            echo "::error::Quota reading failed; opted-in repositories were kept off GitHub-hosted runners, but this run is marked failed until BILLING_TOKEN can read billing. No repository keeps a stale hosted destination because of this failure."
+            fail=1
+          fi
+          exit "$fail"

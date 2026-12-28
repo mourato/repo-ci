@@ -8,10 +8,12 @@
 # Prints one word: github, vps, or wait.
 #
 # Mirrors scripts/ci_offload.py in agent-config (ADR 0007) for eligible
-# jobs: GitHub-hosted below 85% of the cycle, keep the previous
-# destination inside the 85-90% hysteresis band, the VPS at/above it or
-# whenever the reading is unavailable, and wait (no billed minutes, no
-# routing change) when the VPS is down without a quota-proven fallback.
+# jobs: GitHub-hosted strictly below 85% of the cycle (hard cut, no
+# hysteresis: PREVIOUS is accepted for call-site compatibility and
+# ignored), the VPS at/above 85% or whenever the reading is unavailable,
+# and wait when the VPS is down without a quota-proven fallback. The
+# caller clears the routed runner variable on wait/vps-without-labels so
+# a stale hosted destination is never perpetuated.
 set -euo pipefail
 
 pct=${1:-}
@@ -27,12 +29,9 @@ if [[ $pct =~ $num && $age =~ $num ]] \
 fi
 
 prefer_github=false
-if [[ $usable == true ]]; then
-  if (( $(awk -v p="$pct" 'BEGIN { print (p < 85) }') )) \
-    || { [[ $previous == github ]] \
-      && (( $(awk -v p="$pct" 'BEGIN { print (p < 90) }') )); }; then
-    prefer_github=true
-  fi
+if [[ $usable == true ]] \
+  && (( $(awk -v p="$pct" 'BEGIN { print (p < 85) }') )); then
+  prefer_github=true
 fi
 
 if [[ $prefer_github == true ]]; then
